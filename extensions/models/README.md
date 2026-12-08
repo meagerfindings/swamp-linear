@@ -19,7 +19,7 @@ Create a Linear personal API key at https://linear.app/settings/api and store it
 in a swamp vault:
 
 ```bash
-swamp vault put my-vault linear_api_key <your-key>
+swamp vault put my-vault linear_api_key   # prompts for the key
 ```
 
 Then create a model instance:
