@@ -22,6 +22,7 @@ import {
   createIssue,
   createMyIssue,
   deleteIssue,
+  downloadIssueUploads,
   getDocument,
   getIssue,
   getViewer,
@@ -86,6 +87,59 @@ const GlobalArgsSchema = z.object({
     .describe("Default project ID for createMyIssue"),
 });
 
+const CommentSchema = z.object({
+  id: z.string(),
+  body: z.string(),
+  authorName: z.string(),
+  authorId: z.string(),
+  isBot: z.boolean(),
+  createdAt: z.string(),
+});
+
+const AttachmentSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  subtitle: z.string(),
+  url: z.string(),
+  sourceType: z.string(),
+  creatorName: z.string(),
+  createdAt: z.string(),
+});
+
+const UploadRefSchema = z.object({
+  name: z.string(),
+  url: z.string(),
+  source: z.string().describe("description, comment:<id>, or attachment:<id>"),
+});
+
+/**
+ * Issue reference accepted by read methods: `identifier`, or `id` as an alias
+ * because agents often pass `id=SE-123`.
+ */
+const issueRefFields = {
+  identifier: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Issue identifier (e.g. ENG-123) or UUID"),
+  id: z.string().min(1).optional().describe("Alias for identifier"),
+};
+
+const issueRefMessage =
+  "Pass the issue as identifier=SE-123 (id=SE-123 also works)";
+
+/** Resolve `identifier` / `id` to one issue reference. */
+function issueRef(args: { identifier?: string; id?: string }): string {
+  if (args.identifier && args.id && args.identifier !== args.id) {
+    throw new Error(
+      `identifier (${args.identifier}) and id (${args.id}) disagree; pass one`,
+    );
+  }
+  const ref = args.identifier ?? args.id;
+  if (!ref) throw new Error(issueRefMessage);
+  return ref;
+}
+
 const IssueSchema = z.object({
   id: z.string(),
   identifier: z.string(),
@@ -104,6 +158,25 @@ const IssueSchema = z.object({
   assigneeName: z.string(),
   labelNames: z.string(),
   syncedAt: z.string(),
+  // Written by getIssue only; create/update records omit them.
+  commentCount: z.number().optional(),
+  comments: z.array(CommentSchema).optional(),
+  attachments: z.array(AttachmentSchema).optional(),
+  uploads: z.array(UploadRefSchema).optional(),
+});
+
+const IssueUploadsSchema = z.object({
+  issueId: z.string(),
+  identifier: z.string(),
+  directory: z.string(),
+  downloadedAt: z.string(),
+  count: z.number(),
+  files: z.array(UploadRefSchema.extend({
+    path: z.string(),
+    size: z.number(),
+    contentType: z.string(),
+  })),
+  failed: z.array(UploadRefSchema.extend({ error: z.string() })),
 });
 
 const TeamSchema = z.object({
@@ -168,15 +241,6 @@ const LabelSchema = z.object({
   syncedAt: z.string(),
 });
 
-const CommentSchema = z.object({
-  id: z.string(),
-  body: z.string(),
-  authorName: z.string(),
-  authorId: z.string(),
-  isBot: z.boolean(),
-  createdAt: z.string(),
-});
-
 const CommentThreadSchema = z.object({
   issueId: z.string(),
   identifier: z.string(),
@@ -205,14 +269,14 @@ function getClient(
 /**
  * Linear project management model for swamp.
  *
- * Provides 17 methods for managing Linear issues and reading teams, projects,
+ * Provides 18 methods for managing Linear issues and reading teams, projects,
  * documents, project resources, labels, comments, and workflow states.
  * Supports auto-assignment via viewer resolution, label attachment by name,
  * and full comment-thread sync.
  */
 export const model = {
   type: "@mgreten/linear",
-  version: "2026.08.25.1",
+  version: "2026.12.08.1",
   globalArguments: GlobalArgsSchema,
   // Additive releases leave globalArguments unchanged, so existing instances
   // migrate with their configuration untouched.
@@ -233,6 +297,12 @@ export const model = {
       toVersion: "2026.08.25.1",
       description:
         "Add read-only Linear document and project-resource retrieval; config unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => ({ ...old }),
+    },
+    {
+      toVersion: "2026.12.08.1",
+      description:
+        "getIssue adds comments, attachments, uploads, and a summary; add downloadIssueUploads; config unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => ({ ...old }),
     },
   ],
@@ -291,6 +361,13 @@ export const model = {
       lifetime: "infinite" as const,
       garbageCollection: 200,
     },
+    issueUploads: {
+      description:
+        "Local paths and sizes of an issue's uploads saved by downloadIssueUploads",
+      schema: IssueUploadsSchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 50,
+    },
     issueDeletion: {
       description: "Audit record for a verified Linear issue deletion",
       schema: IssueDeletionSchema,
@@ -348,17 +425,44 @@ export const model = {
     },
 
     getIssue: {
-      description: "Fetch a single issue by identifier (e.g. ENG-123) or UUID",
-      arguments: z.object({
-        identifier: z
-          .string()
-          .describe("Issue identifier (e.g. ENG-123) or UUID"),
-      }),
+      description:
+        "Fetch an issue by identifier (e.g. ENG-123) or UUID with its description, comments (author, time, body), attachments, and uploads.linear.app file links. Logs a readable summary; writes issue-<identifier>.",
+      arguments: z.object(issueRefFields).refine(
+        (a) => Boolean(a.identifier ?? a.id),
+        { message: issueRefMessage },
+      ),
       execute: (args: unknown, context: unknown): Promise<MethodResult> =>
         getIssue(
           getClient(context as MethodContext),
           context as MethodContext,
-          args as { identifier: string },
+          {
+            identifier: issueRef(args as { identifier?: string; id?: string }),
+          },
+        ),
+    },
+
+    downloadIssueUploads: {
+      description:
+        "Read-only: download every uploads.linear.app file referenced by an issue (description, comments, attachments) into a local directory with mode 600, sending the API key only to uploads.linear.app. Writes uploads-<identifier> with each path and size.",
+      arguments: z.object({
+        ...issueRefFields,
+        directory: z
+          .string()
+          .min(1)
+          .describe(
+            "Directory to save into; created if missing. Relative paths resolve from the repo root.",
+          ),
+      }).refine((a) => Boolean(a.identifier ?? a.id), {
+        message: issueRefMessage,
+      }),
+      execute: (args: unknown, context: unknown): Promise<MethodResult> =>
+        downloadIssueUploads(
+          getClient(context as MethodContext),
+          context as MethodContext,
+          {
+            identifier: issueRef(args as { identifier?: string; id?: string }),
+            directory: (args as { directory: string }).directory,
+          },
         ),
     },
 
@@ -641,16 +745,17 @@ export const model = {
 
     listComments: {
       description: "Fetch all comments on an issue as a single thread resource",
-      arguments: z.object({
-        identifier: z
-          .string()
-          .describe("Issue identifier (e.g. ENG-123) or UUID"),
-      }),
+      arguments: z.object(issueRefFields).refine(
+        (a) => Boolean(a.identifier ?? a.id),
+        { message: issueRefMessage },
+      ),
       execute: (args: unknown, context: unknown): Promise<MethodResult> =>
         listComments(
           getClient(context as MethodContext),
           context as MethodContext,
-          args as { identifier: string },
+          {
+            identifier: issueRef(args as { identifier?: string; id?: string }),
+          },
         ),
     },
 

@@ -1,10 +1,6 @@
 /** Regression tests for Linear schemas and the deterministic client adapter. */
 
-import {
-  assertEquals,
-  assertRejects,
-  assertThrows,
-} from "jsr:@std/assert@1";
+import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@1";
 import { model } from "./linear.ts";
 import { buildLinearClient, type LinearSDKLike } from "./linear/client.ts";
 
@@ -43,11 +39,22 @@ function issueNode() {
     team: Promise.resolve({ id: "team-1", name: "Engineering", key: "ENG" }),
     project: Promise.resolve(undefined),
     assignee: Promise.resolve(undefined),
-    labels: () => Promise.resolve({
-      nodes: [{ id: "label-1", name: "Bug", color: "#f00" }],
-    }),
+    labels: () =>
+      Promise.resolve({
+        nodes: [{ id: "label-1", name: "Bug", color: "#f00" }],
+      }),
     comments: () => Promise.reject(new Error("unexpected comments call")),
+    attachments: () => Promise.reject(new Error("unexpected attachments call")),
   };
+}
+
+/** A one-page SDK connection over the given nodes. */
+function page<T>(nodes: T[]) {
+  return Promise.resolve({
+    nodes,
+    pageInfo: { hasNextPage: false, endCursor: "" },
+    fetchNext: () => Promise.reject(new Error("unexpected next page")),
+  });
 }
 
 function documentNode() {
@@ -66,26 +73,35 @@ function documentNode() {
 }
 
 Deno.test("global arguments require an API key and preserve optional defaults", () => {
-  assertEquals(model.globalArguments.parse({
-    apiKey: "lin_api_key",
-    defaultTeamId: "team-1",
-    defaultProjectId: "project-1",
-  }), {
-    apiKey: "lin_api_key",
-    defaultTeamId: "team-1",
-    defaultProjectId: "project-1",
-  });
+  assertEquals(
+    model.globalArguments.parse({
+      apiKey: "lin_api_key",
+      defaultTeamId: "team-1",
+      defaultProjectId: "project-1",
+    }),
+    {
+      apiKey: "lin_api_key",
+      defaultTeamId: "team-1",
+      defaultProjectId: "project-1",
+    },
+  );
   assertThrows(() => model.globalArguments.parse({}));
 });
 
 Deno.test("issue method schemas enforce required identifiers and priority bounds", () => {
   assertThrows(() => model.methods.getIssue.arguments.parse({}));
   assertEquals(
-    model.methods.updateIssue.arguments.parse({ identifier: "ENG-42", priority: 0 }),
+    model.methods.updateIssue.arguments.parse({
+      identifier: "ENG-42",
+      priority: 0,
+    }),
     { identifier: "ENG-42", priority: 0 },
   );
   assertThrows(() =>
-    model.methods.updateIssue.arguments.parse({ identifier: "ENG-42", priority: 5 })
+    model.methods.updateIssue.arguments.parse({
+      identifier: "ENG-42",
+      priority: 5,
+    })
   );
 });
 
@@ -95,7 +111,9 @@ Deno.test("document methods accept URLs and require a project ID", () => {
   assertEquals(model.methods.getDocument.arguments.parse({ idOrUrl: url }), {
     idOrUrl: url,
   });
-  assertThrows(() => model.methods.getDocument.arguments.parse({ idOrUrl: "" }));
+  assertThrows(() =>
+    model.methods.getDocument.arguments.parse({ idOrUrl: "" })
+  );
   assertEquals(
     model.methods.listProjectResources.arguments.parse({
       projectId: "project-1",
@@ -248,12 +266,8 @@ Deno.test("getIssue and listComments key resources by identifier, not by issue.i
   };
   const node = {
     ...issueNode(),
-    comments: () =>
-      Promise.resolve({
-        nodes: [],
-        pageInfo: { hasNextPage: false, endCursor: "" },
-        fetchNext: () => Promise.reject(new Error("unexpected next page")),
-      }),
+    comments: () => page([]),
+    attachments: () => page([]),
   };
   const client = buildLinearClient(sdk({ issue: () => Promise.resolve(node) }));
   const { getIssue, listComments } = await import("./linear/methods.ts");
@@ -263,7 +277,10 @@ Deno.test("getIssue and listComments key resources by identifier, not by issue.i
 
   // The issue's UUID is "issue-1"; its human identifier is "ENG-42".
   assertEquals(written[0], { spec: "issue", instance: "issue-ENG-42" });
-  assertEquals(written[1], { spec: "commentThread", instance: "thread-ENG-42" });
+  assertEquals(written[1], {
+    spec: "commentThread",
+    instance: "thread-ENG-42",
+  });
   // Distinct names — no collision.
   assertEquals(written[0].instance === written[1].instance, false);
   // Never keyed by the raw UUID.
@@ -335,7 +352,9 @@ Deno.test("client adapter resolves viewer fields", async () => {
 });
 
 Deno.test("client adapter normalizes absent issue relations", async () => {
-  const client = buildLinearClient(sdk({ issue: () => Promise.resolve(issueNode()) }));
+  const client = buildLinearClient(
+    sdk({ issue: () => Promise.resolve(issueNode()) }),
+  );
   assertEquals(await client.getIssue("ENG-42"), {
     id: "issue-1",
     identifier: "ENG-42",
@@ -362,13 +381,17 @@ Deno.test("client adapter builds nested issue filters and forwards pagination", 
       });
     },
   }));
-  const result = await client.listIssues({
-    teamId: "team-1",
-    assigneeId: "user-1",
-    stateType: "started",
-    projectId: "project-1",
-    labelName: "Bug",
-  }, 25, "cursor-1");
+  const result = await client.listIssues(
+    {
+      teamId: "team-1",
+      assigneeId: "user-1",
+      stateType: "started",
+      projectId: "project-1",
+      labelName: "Bug",
+    },
+    25,
+    "cursor-1",
+  );
   assertEquals(received, {
     filter: {
       team: { id: { eq: "team-1" } },
@@ -391,13 +414,17 @@ Deno.test("client adapter chooses team-scoped and global project sources", async
   const client = buildLinearClient(sdk({
     team: (id) => {
       teamRequested = id;
-      return Promise.resolve({ projects: () => Promise.resolve({
-        nodes: [{ id: "p1", name: "Scoped", state: "started" }],
-      }) });
+      return Promise.resolve({
+        projects: () =>
+          Promise.resolve({
+            nodes: [{ id: "p1", name: "Scoped", state: "started" }],
+          }),
+      });
     },
-    projects: () => Promise.resolve({
-      nodes: [{ id: "p2", name: "Global", state: "planned" }],
-    }),
+    projects: () =>
+      Promise.resolve({
+        nodes: [{ id: "p2", name: "Global", state: "planned" }],
+      }),
   }));
   assertEquals(await client.listProjects("team-1"), [
     { id: "p1", name: "Scoped", state: "started" },
@@ -437,28 +464,31 @@ Deno.test("client adapter resolves a document URL to its slug ID", async () => {
 Deno.test("client adapter lists project documents and external links", async () => {
   const emptyNextPage = () => Promise.reject(new Error("unexpected next page"));
   const client = buildLinearClient(sdk({
-    project: () => Promise.resolve({
-      id: "project-1",
-      name: "Foundations",
-      state: "started",
-      documents: () => Promise.resolve({
-        nodes: [documentNode()],
-        pageInfo: { hasNextPage: false, endCursor: "" },
-        fetchNext: emptyNextPage,
+    project: () =>
+      Promise.resolve({
+        id: "project-1",
+        name: "Foundations",
+        state: "started",
+        documents: () =>
+          Promise.resolve({
+            nodes: [documentNode()],
+            pageInfo: { hasNextPage: false, endCursor: "" },
+            fetchNext: emptyNextPage,
+          }),
+        externalLinks: () =>
+          Promise.resolve({
+            nodes: [{
+              id: "link-1",
+              label: "Runbook",
+              url: "https://example.test/runbook",
+              sortOrder: 5,
+              createdAt: "2026-08-24T13:00:00.000Z",
+              updatedAt: new Date("2026-08-25T13:00:00.000Z"),
+            }],
+            pageInfo: { hasNextPage: false, endCursor: "" },
+            fetchNext: emptyNextPage,
+          }),
       }),
-      externalLinks: () => Promise.resolve({
-        nodes: [{
-          id: "link-1",
-          label: "Runbook",
-          url: "https://example.test/runbook",
-          sortOrder: 5,
-          createdAt: "2026-08-24T13:00:00.000Z",
-          updatedAt: new Date("2026-08-25T13:00:00.000Z"),
-        }],
-        pageInfo: { hasNextPage: false, endCursor: "" },
-        fetchNext: emptyNextPage,
-      }),
-    }),
   }));
 
   const resources = await client.listProjectResources("project-1");
@@ -495,21 +525,24 @@ Deno.test("client adapter paginates and deduplicates project resources", async (
     fetchNext: () => Promise.reject(new Error("unexpected third page")),
   };
   const client = buildLinearClient(sdk({
-    project: () => Promise.resolve({
-      id: "project-1",
-      name: "Foundations",
-      state: "started",
-      documents: () => Promise.resolve({
-        nodes: [documentNode()],
-        pageInfo: { hasNextPage: true, endCursor: "cursor-1" },
-        fetchNext: () => Promise.resolve(secondPage),
+    project: () =>
+      Promise.resolve({
+        id: "project-1",
+        name: "Foundations",
+        state: "started",
+        documents: () =>
+          Promise.resolve({
+            nodes: [documentNode()],
+            pageInfo: { hasNextPage: true, endCursor: "cursor-1" },
+            fetchNext: () => Promise.resolve(secondPage),
+          }),
+        externalLinks: () =>
+          Promise.resolve({
+            nodes: [],
+            pageInfo: { hasNextPage: false, endCursor: "" },
+            fetchNext: () => Promise.reject(new Error("unexpected next page")),
+          }),
       }),
-      externalLinks: () => Promise.resolve({
-        nodes: [],
-        pageInfo: { hasNextPage: false, endCursor: "" },
-        fetchNext: () => Promise.reject(new Error("unexpected next page")),
-      }),
-    }),
   }));
 
   const resources = await client.listProjectResources("project-1");
@@ -522,28 +555,31 @@ Deno.test("client adapter paginates and deduplicates project resources", async (
 Deno.test("document methods write distinct document and link resources", async () => {
   const client = buildLinearClient(sdk({
     document: () => Promise.resolve(documentNode()),
-    project: () => Promise.resolve({
-      id: "project-1",
-      name: "Foundations",
-      state: "started",
-      documents: () => Promise.resolve({
-        nodes: [documentNode()],
-        pageInfo: { hasNextPage: false, endCursor: "" },
-        fetchNext: () => Promise.reject(new Error("unexpected next page")),
+    project: () =>
+      Promise.resolve({
+        id: "project-1",
+        name: "Foundations",
+        state: "started",
+        documents: () =>
+          Promise.resolve({
+            nodes: [documentNode()],
+            pageInfo: { hasNextPage: false, endCursor: "" },
+            fetchNext: () => Promise.reject(new Error("unexpected next page")),
+          }),
+        externalLinks: () =>
+          Promise.resolve({
+            nodes: [{
+              id: "link-1",
+              label: "Runbook",
+              url: "https://example.test/runbook",
+              sortOrder: 5,
+              createdAt: "2026-08-24T13:00:00.000Z",
+              updatedAt: "2026-08-25T13:00:00.000Z",
+            }],
+            pageInfo: { hasNextPage: false, endCursor: "" },
+            fetchNext: () => Promise.reject(new Error("unexpected next page")),
+          }),
       }),
-      externalLinks: () => Promise.resolve({
-        nodes: [{
-          id: "link-1",
-          label: "Runbook",
-          url: "https://example.test/runbook",
-          sortOrder: 5,
-          createdAt: "2026-08-24T13:00:00.000Z",
-          updatedAt: "2026-08-25T13:00:00.000Z",
-        }],
-        pageInfo: { hasNextPage: false, endCursor: "" },
-        fetchNext: () => Promise.reject(new Error("unexpected next page")),
-      }),
-    }),
   }));
   const written: Array<{ spec: string; instance: string }> = [];
   const context = {
@@ -616,8 +652,10 @@ Deno.test("client adapter sorts comments and resolves user and bot authors", asy
 
 Deno.test("client adapter reports create and update response failures", async () => {
   const client = buildLinearClient(sdk({
-    createIssue: () => Promise.resolve({ success: false, issue: Promise.resolve(undefined) }),
-    updateIssue: () => Promise.resolve({ success: true, issue: Promise.resolve(undefined) }),
+    createIssue: () =>
+      Promise.resolve({ success: false, issue: Promise.resolve(undefined) }),
+    updateIssue: () =>
+      Promise.resolve({ success: true, issue: Promise.resolve(undefined) }),
   }));
   await assertRejects(
     () => client.createIssue({ title: "Ship", teamId: "team-1" }),
@@ -748,10 +786,11 @@ Deno.test("deleteIssue replays matching evidence without another API mutation", 
 
 Deno.test("client adapter reports failed and empty comment creation", async () => {
   const failed = buildLinearClient(sdk({
-    createComment: () => Promise.resolve({
-      success: false,
-      comment: Promise.resolve(undefined),
-    }),
+    createComment: () =>
+      Promise.resolve({
+        success: false,
+        comment: Promise.resolve(undefined),
+      }),
   }));
   await assertRejects(
     () => failed.createComment("issue-1", "Hello"),
@@ -760,14 +799,235 @@ Deno.test("client adapter reports failed and empty comment creation", async () =
   );
 
   const empty = buildLinearClient(sdk({
-    createComment: () => Promise.resolve({
-      success: true,
-      comment: Promise.resolve(undefined),
-    }),
+    createComment: () =>
+      Promise.resolve({
+        success: true,
+        comment: Promise.resolve(undefined),
+      }),
   }));
   await assertRejects(
     () => empty.createComment("issue-1", "Hello"),
     Error,
     "commentCreate returned no comment",
   );
+});
+
+// ── getIssue detail, uploads, id alias ────────────────────────────────
+
+const UPLOAD_CSV = "https://uploads.linear.app/org/aaa/bbb";
+const UPLOAD_MOV = "https://uploads.linear.app/org/ccc/ddd";
+const UPLOAD_PNG = "https://uploads.linear.app/org/eee/fff";
+
+function detailNode() {
+  return {
+    ...issueNode(),
+    description:
+      `See [Empty Projects.csv](<${UPLOAD_CSV}>) and {braces}.\n![image.png](${UPLOAD_PNG})`,
+    comments: () =>
+      page([
+        {
+          id: "c2",
+          body: `Video: [IMG_2009.mov](${UPLOAD_MOV})\nsecond line`,
+          createdAt: "2026-12-02T00:00:00.000Z",
+          user: Promise.resolve({ id: "u2", name: "Bo" }),
+        },
+        {
+          id: "c1",
+          body: `Same csv again ${UPLOAD_CSV}`,
+          createdAt: new Date("2026-12-01T00:00:00.000Z"),
+          user: Promise.resolve({ id: "u1", name: "Al" }),
+        },
+      ]),
+    attachments: () =>
+      page([
+        {
+          id: "a1",
+          title: "Zendesk ticket 99",
+          url: "https://companycam.zendesk.com/tickets/99",
+          sourceType: "zendesk",
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          id: "a2",
+          title: "IMG_2009.mov",
+          url: UPLOAD_MOV,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ]),
+  };
+}
+
+function recordingContext() {
+  const written: Array<
+    { spec: string; instance: string; data: Record<string, unknown> }
+  > = [];
+  const logged: string[] = [];
+  return {
+    written,
+    logged,
+    context: {
+      globalArgs: { apiKey: "lin_api_secret" },
+      definition: { name: "my-linear" },
+      logger: { info: (msg: string) => logged.push(msg) },
+      writeResource: (
+        spec: string,
+        instance: string,
+        data: Record<string, unknown>,
+      ) => {
+        written.push({ spec, instance, data });
+        return Promise.resolve({ spec, instance, data });
+      },
+    },
+  };
+}
+
+Deno.test("getIssue records comments, attachments, and deduplicated uploads, and logs a summary", async () => {
+  const client = buildLinearClient(
+    sdk({ issue: () => Promise.resolve(detailNode()) }),
+  );
+  const { getIssue } = await import("./linear/methods.ts");
+  const { written, logged, context } = recordingContext();
+
+  await getIssue(client, context, { identifier: "ENG-42" });
+
+  const data = written[0].data as {
+    comments: Array<{ id: string; authorName: string }>;
+    attachments: Array<{ sourceType: string }>;
+    uploads: Array<{ name: string; url: string; source: string }>;
+    commentCount: number;
+  };
+  assertEquals(written[0].instance, "issue-ENG-42");
+  model.resources.issue.schema.parse(data);
+  assertEquals(data.commentCount, 2);
+  assertEquals(data.comments.map((c) => c.authorName), ["Al", "Bo"]);
+  assertEquals(data.attachments.map((a) => a.sourceType), ["zendesk", ""]);
+  // First mention wins; the Zendesk link is not an upload.
+  assertEquals(data.uploads, [
+    { name: "Empty Projects.csv", url: UPLOAD_CSV, source: "description" },
+    { name: "image.png", url: UPLOAD_PNG, source: "description" },
+    { name: "IMG_2009.mov", url: UPLOAD_MOV, source: "comment:c2" },
+  ]);
+  const text = logged.join("\n");
+  assertEquals(text.includes("Bo: Video: [IMG_2009.mov]"), true);
+  assertEquals(text.includes("⏎ second line"), true);
+  // swamp's logger reads {name} as a placeholder, so braces are doubled.
+  assertEquals(text.includes("{{braces}}"), true);
+  assertEquals(
+    text.includes(
+      "downloadIssueUploads --input identifier=ENG-42 --input directory=<dir>",
+    ),
+    true,
+  );
+  assertEquals(text.includes('name == "issue-ENG-42"'), true);
+});
+
+Deno.test("getIssue, listComments, and downloadIssueUploads accept id as an alias", () => {
+  assertEquals(model.methods.getIssue.arguments.parse({ id: "SE-301" }), {
+    id: "SE-301",
+  });
+  assertEquals(model.methods.listComments.arguments.parse({ id: "SE-301" }), {
+    id: "SE-301",
+  });
+  const err = assertThrows(() => model.methods.getIssue.arguments.parse({}));
+  assertEquals(String(err).includes("identifier=SE-123"), true);
+  assertThrows(() =>
+    model.methods.downloadIssueUploads.arguments.parse({ id: "SE-301" })
+  );
+});
+
+Deno.test("downloadIssueUploads saves files with mode 600 and sends the key only to Linear", async () => {
+  const client = buildLinearClient(
+    sdk({ issue: () => Promise.resolve(detailNode()) }),
+  );
+  const { downloadIssueUploads } = await import("./linear/methods.ts");
+  const { written, context } = recordingContext();
+  const dir = await Deno.makeTempDir();
+  const requests: Array<{ url: string; auth: string }> = [];
+  const fetchImpl = (
+    url: string,
+    init: { headers: Record<string, string> },
+  ) => {
+    requests.push({ url, auth: init.headers.Authorization });
+    return Promise.resolve(
+      new Response(`body of ${url}`, {
+        headers: { "content-type": "text/csv" },
+      }),
+    );
+  };
+  try {
+    await downloadIssueUploads(
+      client,
+      context,
+      { identifier: "ENG-42", directory: `${dir}/SE-42` },
+      fetchImpl,
+    );
+    assertEquals(requests.map((r) => r.url), [
+      UPLOAD_CSV,
+      UPLOAD_PNG,
+      UPLOAD_MOV,
+    ]);
+    assertEquals(requests.every((r) => r.auth === "lin_api_secret"), true);
+    const record = written[0];
+    assertEquals(record.instance, "uploads-ENG-42");
+    model.resources.issueUploads.schema.parse(record.data);
+    const files = record.data.files as Array<{ path: string; size: number }>;
+    assertEquals(files.map((f) => f.path), [
+      `${dir}/SE-42/Empty Projects.csv`,
+      `${dir}/SE-42/image.png`,
+      `${dir}/SE-42/IMG_2009.mov`,
+    ]);
+    for (const f of files) {
+      const info = await Deno.stat(f.path);
+      assertEquals(info.mode! & 0o777, 0o600);
+      assertEquals(info.size, f.size);
+      assertEquals(f.size > 0, true);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("downloadIssueUploads records a failed download and then fails the run", async () => {
+  const client = buildLinearClient(
+    sdk({ issue: () => Promise.resolve(detailNode()) }),
+  );
+  const { downloadIssueUploads } = await import("./linear/methods.ts");
+  const { written, context } = recordingContext();
+  const dir = await Deno.makeTempDir();
+  const fetchImpl = (url: string) =>
+    Promise.resolve(
+      url === UPLOAD_PNG
+        ? new Response("nope", { status: 403 })
+        : new Response("ok"),
+    );
+  try {
+    await assertRejects(
+      () =>
+        downloadIssueUploads(
+          client,
+          context,
+          { identifier: "ENG-42", directory: dir },
+          fetchImpl,
+        ),
+      Error,
+      "image.png (HTTP 403)",
+    );
+    assertEquals((written[0].data.files as unknown[]).length, 2);
+    assertEquals(
+      (written[0].data.failed as Array<{ url: string }>)[0].url,
+      UPLOAD_PNG,
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("safeFileName strips paths and deduplicates case-insensitively", async () => {
+  const { safeFileName } = await import("./linear/methods.ts");
+  const taken = new Set<string>();
+  assertEquals(safeFileName("../../etc/passwd", taken), "passwd");
+  assertEquals(safeFileName("report.csv", taken), "report.csv");
+  assertEquals(safeFileName("REPORT.csv", taken), "REPORT-2.csv");
+  assertEquals(safeFileName(".hidden", taken), "hidden");
+  assertEquals(safeFileName("", taken), "upload");
 });

@@ -1,11 +1,11 @@
 # @mgreten/linear
 
-Linear project management integration for swamp. Provides verified issue CRUD, viewer
-auto-assignment, label management by name, comment threads, and
-document/project-resource retrieval alongside team/project/state listing — all
-backed by the official `@linear/sdk`. Every API response is written as a swamp
-resource, making it available for CEL expressions, data queries, and workflow
-chaining.
+Linear project management integration for swamp. Provides verified issue CRUD,
+viewer auto-assignment, label management by name, comment threads, issue upload
+downloads, and document/project-resource retrieval alongside team/project/state
+listing — all backed by the official `@linear/sdk`. Every API response is
+written as a swamp resource, making it available for CEL expressions, data
+queries, and workflow chaining.
 
 ## Installation
 
@@ -15,8 +15,8 @@ swamp extension pull @mgreten/linear
 
 ## Setup
 
-Create a Linear personal API key at https://linear.app/settings/api and store
-it in a swamp vault:
+Create a Linear personal API key at https://linear.app/settings/api and store it
+in a swamp vault:
 
 ```bash
 swamp vault put my-vault linear_api_key <your-key>
@@ -43,8 +43,12 @@ swamp model method run my-linear createMyIssue \
   --input description="Users report 500 on /login" \
   --input priority=2
 
-# Fetch an issue by identifier
+# Fetch an issue with its description, comments, attachments, and uploads
 swamp model method run my-linear getIssue --input identifier="ENG-123"
+
+# Download the issue's uploaded files (CSVs, videos) into a local directory
+swamp model method run my-linear downloadIssueUploads \
+  --input identifier="ENG-123" --input directory=.amp/in/ENG-123
 
 # Update an issue
 swamp model method run my-linear updateIssue \
@@ -94,11 +98,11 @@ swamp model method run my-linear createComment \
 
 ## Global Arguments
 
-| Argument           | Type   | Required | Description                                          |
-| ------------------ | ------ | -------- | ---------------------------------------------------- |
-| `apiKey`           | string | Yes      | Linear personal API key (use a vault expression)     |
-| `defaultTeamId`    | string | No       | Default team ID when no `teamId` is specified        |
-| `defaultProjectId` | string | No       | Default project ID for `createMyIssue`               |
+| Argument           | Type   | Required | Description                                      |
+| ------------------ | ------ | -------- | ------------------------------------------------ |
+| `apiKey`           | string | Yes      | Linear personal API key (use a vault expression) |
+| `defaultTeamId`    | string | No       | Default team ID when no `teamId` is specified    |
+| `defaultProjectId` | string | No       | Default project ID for `createMyIssue`           |
 
 ## Methods
 
@@ -115,8 +119,35 @@ and `defaultProjectId` from global arguments. Accepts optional `priority`,
 
 ### getIssue
 
-Fetch a single issue by identifier (e.g. `ENG-123`) or UUID. Writes an `issue`
-resource with full details including state, assignee, labels, and project.
+Fetch a single issue by `identifier` (e.g. `ENG-123`) or UUID; `id` works as an
+alias, and passing neither fails with a message naming `identifier=`. Writes
+`issue-<identifier>` with state, assignee, labels, and project plus:
+
+- `description` (full Markdown)
+- `comments`: every comment, oldest first, with `authorName`, `createdAt`,
+  `body`, and `isBot`
+- `attachments`: linked items (Slack threads, Intercom, Zendesk, files) with
+  `title`, `url`, `sourceType`, and `creatorName`
+- `uploads`: every `uploads.linear.app` file linked from the description,
+  comments, or attachments, with its name (the Markdown link text), URL, and
+  where it was found
+
+The run log prints a readable summary: the header, the first 40 description
+lines, each comment on one line, attachments, uploads, and the commands to
+download the uploads and read the full record.
+
+### downloadIssueUploads
+
+Read-only. Downloads every file in `getIssue`'s `uploads` list into `directory`
+(created with mode 700 if missing; relative paths resolve from the repo root).
+Files are written with mode 600, named after their link text, with path
+separators stripped and duplicates suffixed. `uploads.linear.app` needs the API
+key in the `Authorization` header; the key is sent only to that host. Writes
+`uploads-<identifier>` with `directory`, and `files` (each `path`, `size`,
+`contentType`, source URL) and `failed` entries. If any download fails, the
+record is still written and the run fails naming the files.
+
+Uploads are customer data: delete the directory when the work ends.
 
 ### updateIssue
 
@@ -156,16 +187,16 @@ Create an issue with full control over all fields: `title`, `description`,
 `estimate`.
 
 Pass `parentId` (an existing issue ID) to create the new issue as a
-**sub-issue** of that parent. Pass `estimate` to set the story-point
-estimate on the team's configured estimation scale. To create a whole epic
-in one call, prefer `createEpic` below.
+**sub-issue** of that parent. Pass `estimate` to set the story-point estimate on
+the team's configured estimation scale. To create a whole epic in one call,
+prefer `createEpic` below.
 
 ### createEpic
 
-Create an epic in a single call: one parent issue plus N child sub-issues
-linked to it. The parent is created first; each child is then created with
-its `parentId` set to the parent's returned ID, inheriting the parent's
-`teamId` unless it sets its own.
+Create an epic in a single call: one parent issue plus N child sub-issues linked
+to it. The parent is created first; each child is then created with its
+`parentId` set to the parent's returned ID, inheriting the parent's `teamId`
+unless it sets its own.
 
 ```yaml
 # method inputs
@@ -178,11 +209,11 @@ children:
   - { title: "Slice 2: thumbnail render + gallery UI", estimate: 3 }
 ```
 
-Every issue (parent and each child) is written as an `issue` resource.
-Linear has no multi-issue transaction, so creation is **not atomic**: if a
-child fails after the parent (and some siblings) succeeded, the method
-throws an error naming how many children were created, so you can reconcile
-rather than blindly recreate the whole epic.
+Every issue (parent and each child) is written as an `issue` resource. Linear
+has no multi-issue transaction, so creation is **not atomic**: if a child fails
+after the parent (and some siblings) succeeded, the method throws an error
+naming how many children were created, so you can reconcile rather than blindly
+recreate the whole epic.
 
 ### listTeams
 
@@ -216,9 +247,9 @@ resource.
 
 ### listComments
 
-Fetch all comments on an issue as a single thread resource, sorted
-oldest-first. Follows pagination to exhaustion. Writes one `commentThread`
-resource keyed by issue ID.
+Fetch all comments on an issue as a single thread resource, sorted oldest-first.
+Follows pagination to exhaustion. Writes one `commentThread` resource named
+`thread-<identifier>`. Accepts `id` as an alias for `identifier`.
 
 ### createComment
 
@@ -227,18 +258,19 @@ refreshed `commentThread` resource so consumers always read from one spec.
 
 ## Resources
 
-| Resource              | Description                              | Lifetime | GC  |
-| --------------------- | ---------------------------------------- | -------- | --- |
-| `issue`               | Linear issue with relations              | infinite | 200 |
-| `team`                | Linear team                              | infinite | 50  |
-| `project`             | Linear project                           | infinite | 100 |
-| `document`            | Document with Markdown and project       | infinite | 200 |
-| `projectExternalLink` | External link from a project's Resources | infinite | 200 |
-| `workflowState`       | Workflow state (Backlog, etc.)           | infinite | 50  |
-| `viewer`              | Authenticated Linear user                | infinite | 5   |
-| `label`               | Issue label                              | infinite | 100 |
-| `commentThread`       | Full comment thread on an issue          | infinite | 200 |
-| `issueDeletion`       | Verified issue deletion audit            | infinite | 50  |
+| Resource              | Description                                 | Lifetime | GC  |
+| --------------------- | ------------------------------------------- | -------- | --- |
+| `issue`               | Linear issue with relations                 | infinite | 200 |
+| `team`                | Linear team                                 | infinite | 50  |
+| `project`             | Linear project                              | infinite | 100 |
+| `document`            | Document with Markdown and project          | infinite | 200 |
+| `projectExternalLink` | External link from a project's Resources    | infinite | 200 |
+| `workflowState`       | Workflow state (Backlog, etc.)              | infinite | 50  |
+| `viewer`              | Authenticated Linear user                   | infinite | 5   |
+| `label`               | Issue label                                 | infinite | 100 |
+| `commentThread`       | Full comment thread on an issue             | infinite | 200 |
+| `issueUploads`        | Local paths and sizes of downloaded uploads | infinite | 50  |
+| `issueDeletion`       | Verified issue deletion audit               | infinite | 50  |
 
 ## How It Works
 
@@ -254,11 +286,11 @@ distinction while retrieving both parts of the Resources UI.
 
 ## Acknowledgments
 
-The client abstraction pattern (typed `LinearSDKLike` interface, `buildLinearClient`
-factory, promise-based relation resolution) is derived from
-[`@hivemq/linear`](https://swamp.club/extensions/@hivemq/linear) by HiveMQ.
-This extension extends their foundation with viewer resolution, issue updates,
-label management, and filtered listing.
+The client abstraction pattern (typed `LinearSDKLike` interface,
+`buildLinearClient` factory, promise-based relation resolution) is derived from
+[`@hivemq/linear`](https://swamp.club/extensions/@hivemq/linear) by HiveMQ. This
+extension extends their foundation with viewer resolution, issue updates, label
+management, and filtered listing.
 
 ## License
 

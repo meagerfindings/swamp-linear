@@ -7,7 +7,13 @@
  * @module
  */
 
-import type { IssueFilter, LinearClient } from "./client.ts";
+import type {
+  IssueDetailData,
+  IssueFilter,
+  LinearClient,
+  UploadRef,
+} from "./client.ts";
+import { hostOf, LINEAR_UPLOADS_HOST } from "./client.ts";
 
 /** Global arguments available to all methods. */
 export interface GlobalArgs {
@@ -26,7 +32,9 @@ export interface DataHandle {
 /** Swamp method execution context. */
 export interface MethodContext {
   globalArgs: GlobalArgs;
-  logger: { info: (msg: string) => void };
+  logger: { info: (msg: string) => void; warning?: (msg: string) => void };
+  definition?: { name: string };
+  repoDir?: string;
   readResource?: (
     instance: string,
   ) => Promise<Record<string, unknown> | null>;
@@ -187,7 +195,8 @@ export async function createMyIssue(
 }
 
 /**
- * Fetch a single issue by identifier or UUID.
+ * Fetch a single issue by identifier or UUID, with its comments, attachments,
+ * and uploaded files, and log a readable summary.
  *
  * The resource is keyed by `issue-<identifier>` (e.g. `issue-ENG-742`), not by
  * the issue UUID, so consumers can address it deterministically from the
@@ -201,13 +210,204 @@ export async function getIssue(
   context: MethodContext,
   args: { identifier: string },
 ): Promise<MethodResult> {
-  context.logger.info(`Fetching issue ${args.identifier}`);
-  const issue = await client.getIssue(args.identifier);
+  const issue = await client.getIssueDetail(args.identifier);
   const handle = await context.writeResource(
     "issue",
     `issue-${issue.identifier}`,
-    issueResourceData(issue),
+    {
+      ...issueResourceData(issue),
+      commentCount: issue.comments.length,
+      comments: issue.comments,
+      attachments: issue.attachments,
+      uploads: issue.uploads,
+    },
   );
+  logLines(context, formatIssueSummary(issue, modelName(context)));
+  return { dataHandles: [handle] };
+}
+
+/** The instance name used in suggested commands. */
+function modelName(context: MethodContext): string {
+  return context.definition?.name ?? "<model>";
+}
+
+/**
+ * Log text line by line. swamp's logger treats `{name}` as a placeholder, so
+ * braces from ticket text are doubled to print literally.
+ */
+function logLines(context: MethodContext, text: string): void {
+  for (const line of text.split("\n")) {
+    context.logger.info(line.replace(/\{/g, "{{").replace(/\}/g, "}}"));
+  }
+}
+
+/** Cut text to `max` characters, marking the cut. */
+function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+/** A short, readable view of an issue for stdout; the full text is in data. */
+export function formatIssueSummary(
+  issue: IssueDetailData,
+  model: string,
+): string {
+  const lines = [
+    `${issue.identifier} ${issue.title}`,
+    `state: ${issue.state.name || "-"} · priority: ${issue.priority} · ` +
+    `assignee: ${issue.assignee?.name ?? "-"} · team: ${issue.team.key} · ` +
+    `labels: ${issue.labels.map((l) => l.name).join(", ") || "-"}`,
+    issue.url,
+    "",
+    `description (${issue.description.length} chars):`,
+  ];
+  const descLines = issue.description.trim().split("\n");
+  lines.push(...descLines.slice(0, 40).map((l) => `  ${clip(l, 240)}`));
+  if (descLines.length > 40) {
+    lines.push(`  … ${descLines.length - 40} more lines in the issue record`);
+  }
+  lines.push("", `comments (${issue.comments.length}):`);
+  for (const c of issue.comments) {
+    const body = clip(c.body.trim().replace(/\s*\n\s*/g, " ⏎ "), 400);
+    lines.push(
+      `  ${c.createdAt} ${c.authorName || "unknown"}${
+        c.isBot ? " (bot)" : ""
+      }: ${body}`,
+    );
+  }
+  lines.push("", `attachments (${issue.attachments.length}):`);
+  for (const a of issue.attachments) {
+    lines.push(
+      `  ${a.title || "(untitled)"}${
+        a.sourceType ? ` [${a.sourceType}]` : ""
+      }: ${a.url}`,
+    );
+  }
+  lines.push("", `uploads (${issue.uploads.length}):`);
+  for (const u of issue.uploads) {
+    lines.push(`  ${u.name} (${u.source}): ${u.url}`);
+  }
+  if (issue.uploads.length > 0) {
+    lines.push(
+      `  download: swamp model method run ${model} downloadIssueUploads --input identifier=${issue.identifier} --input directory=<dir>`,
+    );
+  }
+  lines.push(
+    "",
+    `full record: swamp data query 'modelName == "${model}" && name == "issue-${issue.identifier}"' --select content`,
+  );
+  return lines.join("\n");
+}
+
+/** Minimal fetch signature used for upload downloads (injectable in tests). */
+export type FetchLike = (
+  url: string,
+  init: { headers: Record<string, string>; signal?: AbortSignal },
+) => Promise<Response>;
+
+/** Make a link text safe and unique as a file name in one directory. */
+export function safeFileName(name: string, taken: Set<string>): string {
+  const base = (name.split(/[\\/]/).at(-1) ?? "")
+    .replace(/[^A-Za-z0-9._ -]/g, "_")
+    .replace(/^[.\s]+/, "")
+    .trim()
+    .slice(0, 120) || "upload";
+  let candidate = base;
+  for (let n = 2; taken.has(candidate.toLowerCase()); n++) {
+    const dot = base.lastIndexOf(".");
+    candidate = dot > 0
+      ? `${base.slice(0, dot)}-${n}${base.slice(dot)}`
+      : `${base}-${n}`;
+  }
+  taken.add(candidate.toLowerCase());
+  return candidate;
+}
+
+/**
+ * Download every uploads.linear.app file referenced by an issue into a local
+ * directory (created 700, files written 600), and record each path and size.
+ * Read-only on Linear. The API key is sent only to uploads.linear.app.
+ */
+export async function downloadIssueUploads(
+  client: LinearClient,
+  context: MethodContext,
+  args: { identifier: string; directory: string },
+  fetchImpl: FetchLike = fetch,
+): Promise<MethodResult> {
+  const issue = await client.getIssueDetail(args.identifier);
+  const directory = args.directory.startsWith("/")
+    ? args.directory
+    : `${context.repoDir ?? Deno.cwd()}/${args.directory}`;
+  await Deno.mkdir(directory, { recursive: true, mode: 0o700 });
+
+  const taken = new Set<string>();
+  const files: Array<
+    UploadRef & { path: string; size: number; contentType: string }
+  > = [];
+  const failed: Array<UploadRef & { error: string }> = [];
+  for (const upload of issue.uploads) {
+    if (hostOf(upload.url) !== LINEAR_UPLOADS_HOST) {
+      failed.push({ ...upload, error: `not on ${LINEAR_UPLOADS_HOST}` });
+      continue;
+    }
+    const path = `${directory}/${safeFileName(upload.name, taken)}`;
+    try {
+      const res = await fetchImpl(upload.url, {
+        headers: { Authorization: context.globalArgs.apiKey },
+      });
+      if (!res.ok || !res.body) {
+        await res.body?.cancel();
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const file = await Deno.open(path, {
+        write: true,
+        create: true,
+        truncate: true,
+        mode: 0o600,
+      });
+      await res.body.pipeTo(file.writable);
+      await Deno.chmod(path, 0o600);
+      const { size } = await Deno.stat(path);
+      files.push({
+        ...upload,
+        path,
+        size,
+        contentType: res.headers.get("content-type") ?? "",
+      });
+    } catch (err) {
+      failed.push({ ...upload, error: (err as Error).message });
+    }
+  }
+
+  const handle = await context.writeResource(
+    "issueUploads",
+    `uploads-${issue.identifier}`,
+    {
+      issueId: issue.id,
+      identifier: issue.identifier,
+      directory,
+      downloadedAt: new Date().toISOString(),
+      count: files.length,
+      files,
+      failed,
+    },
+  );
+  logLines(
+    context,
+    [
+      `${issue.identifier}: ${files.length} of ${issue.uploads.length} upload(s) saved to ${directory} (mode 600)`,
+      ...files.map((f) =>
+        `  ${f.path} (${f.size} bytes, ${f.contentType || "unknown type"})`
+      ),
+      ...failed.map((f) => `  failed: ${f.name} ${f.url}: ${f.error}`),
+      "These are customer files: delete them when the investigation ends.",
+    ].join("\n"),
+  );
+  if (failed.length > 0) {
+    throw new Error(
+      `downloadIssueUploads: ${failed.length} upload(s) failed: ` +
+        failed.map((f) => `${f.name} (${f.error})`).join(", "),
+    );
+  }
   return { dataHandles: [handle] };
 }
 

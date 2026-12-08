@@ -98,6 +98,107 @@ export interface CommentData {
   createdAt: string;
 }
 
+/** A link attached to an issue (an upload, Slack thread, Zendesk ticket...). */
+export interface AttachmentData {
+  id: string;
+  title: string;
+  subtitle: string;
+  url: string;
+  sourceType: string;
+  creatorName: string;
+  createdAt: string;
+}
+
+/** A file on uploads.linear.app referenced by an issue. */
+export interface UploadRef {
+  /** File name from the Markdown link text, or the URL's last segment. */
+  name: string;
+  url: string;
+  /** Where it was found: `description`, `comment:<id>`, or `attachment:<id>`. */
+  source: string;
+}
+
+/** An issue with its comments, attachments, and uploaded files. */
+export interface IssueDetailData extends IssueData {
+  comments: CommentData[];
+  attachments: AttachmentData[];
+  uploads: UploadRef[];
+}
+
+/** Host serving files uploaded to Linear; it requires the API key. */
+export const LINEAR_UPLOADS_HOST = "uploads.linear.app";
+
+/**
+ * Find uploads.linear.app links in Markdown, named by their link text when
+ * there is one (`[IMG_2009.mov](https://uploads.linear.app/...)`).
+ */
+export function extractUploadLinks(
+  markdown: string,
+  source: string,
+): UploadRef[] {
+  const found = new Map<string, UploadRef>();
+  const linked =
+    /!?\[([^\]]*)\]\(<?(https:\/\/uploads\.linear\.app\/[^)\s>]+)>?\)/g;
+  for (const m of markdown.matchAll(linked)) {
+    if (!found.has(m[2])) {
+      found.set(m[2], {
+        name: m[1].trim() || urlBaseName(m[2]),
+        url: m[2],
+        source,
+      });
+    }
+  }
+  const bare = /https:\/\/uploads\.linear\.app\/[^\s)>\]"']+/g;
+  for (const m of markdown.matchAll(bare)) {
+    if (!found.has(m[0])) {
+      found.set(m[0], { name: urlBaseName(m[0]), url: m[0], source });
+    }
+  }
+  return [...found.values()];
+}
+
+function urlBaseName(url: string): string {
+  try {
+    return new URL(url).pathname.split("/").filter(Boolean).at(-1) ?? "upload";
+  } catch {
+    return "upload";
+  }
+}
+
+/**
+ * Every upload referenced by the description, comments, and attachments,
+ * deduplicated by URL in that order.
+ */
+export function collectUploads(
+  description: string,
+  comments: CommentData[],
+  attachments: AttachmentData[],
+): UploadRef[] {
+  const all = [
+    ...extractUploadLinks(description, "description"),
+    ...comments.flatMap((c) => extractUploadLinks(c.body, `comment:${c.id}`)),
+    ...attachments
+      .filter((a) => hostOf(a.url) === LINEAR_UPLOADS_HOST)
+      .map((a) => ({
+        name: a.title || urlBaseName(a.url),
+        url: a.url,
+        source: `attachment:${a.id}`,
+      })),
+  ];
+  const byUrl = new Map<string, UploadRef>();
+  for (const u of all) if (!byUrl.has(u.url)) byUrl.set(u.url, u);
+  return [...byUrl.values()];
+}
+
+/** The host of a URL, or "" when it does not parse. */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
+
 /** Input for creating a Linear issue. */
 export interface CreateIssueInput {
   title: string;
@@ -150,6 +251,17 @@ interface SDKCommentNode {
   botActor?: { id?: string; name?: string } | undefined;
 }
 
+/** Raw SDK attachment node. */
+interface SDKAttachmentNode {
+  id: string;
+  title: string;
+  subtitle?: string | null;
+  url: string;
+  sourceType?: string | null;
+  createdAt: Date | string;
+  creator?: Promise<{ id: string; name: string } | undefined>;
+}
+
 interface SDKDocumentNode {
   id: string;
   slugId: string;
@@ -200,6 +312,9 @@ interface SDKIssueNode {
   comments: (
     variables?: { first?: number; after?: string },
   ) => Promise<SDKConnection<SDKCommentNode>>;
+  attachments: (
+    variables?: { first?: number },
+  ) => Promise<SDKConnection<SDKAttachmentNode>>;
 }
 
 /** Minimal subset of the `@linear/sdk` client used by this extension. */
@@ -329,6 +444,21 @@ async function fetchAllComments(
   return comments;
 }
 
+async function resolveAttachment(
+  attachment: SDKAttachmentNode,
+): Promise<AttachmentData> {
+  const creator = attachment.creator ? await attachment.creator : undefined;
+  return {
+    id: attachment.id,
+    title: attachment.title ?? "",
+    subtitle: attachment.subtitle ?? "",
+    url: attachment.url,
+    sourceType: attachment.sourceType ?? "",
+    creatorName: creator?.name ?? "",
+    createdAt: isoDate(attachment.createdAt),
+  };
+}
+
 async function resolveIssue(issue: SDKIssueNode): Promise<IssueData> {
   const [state, team, project, assignee, labelsConn] = await Promise.all([
     issue.state,
@@ -364,6 +494,8 @@ export interface LinearClient {
   createIssue(input: CreateIssueInput): Promise<IssueData>;
   /** Fetch a single issue by identifier or UUID. */
   getIssue(id: string): Promise<IssueData>;
+  /** Fetch an issue with its comments, attachments, and uploaded files. */
+  getIssueDetail(id: string): Promise<IssueDetailData>;
   /** Update fields on an existing issue. */
   updateIssue(id: string, input: UpdateIssueInput): Promise<IssueData>;
   /** Permanently delete an issue. */
@@ -418,6 +550,24 @@ export function buildLinearClient(sdk: LinearSDKLike): LinearClient {
     async getIssue(id: string): Promise<IssueData> {
       const issue = await sdk.issue(id);
       return resolveIssue(issue);
+    },
+
+    async getIssueDetail(id: string): Promise<IssueDetailData> {
+      const issue = await sdk.issue(id);
+      const [base, comments, attachmentNodes] = await Promise.all([
+        resolveIssue(issue),
+        fetchAllComments(issue),
+        issue.attachments({ first: 50 }).then(allConnectionNodes),
+      ]);
+      const attachments = await Promise.all(
+        attachmentNodes.map(resolveAttachment),
+      );
+      return {
+        ...base,
+        comments,
+        attachments,
+        uploads: collectUploads(base.description, comments, attachments),
+      };
     },
 
     async updateIssue(
