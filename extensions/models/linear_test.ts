@@ -3,6 +3,7 @@
 import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@1";
 import { model } from "./linear.ts";
 import { buildLinearClient, type LinearSDKLike } from "./linear/client.ts";
+import { deleteComment } from "./linear/methods.ts";
 
 function sdk(overrides: Partial<LinearSDKLike> = {}): LinearSDKLike {
   const unsupported = (): never => {
@@ -23,6 +24,8 @@ function sdk(overrides: Partial<LinearSDKLike> = {}): LinearSDKLike {
     workflowStates: unsupported,
     issueLabels: unsupported,
     createComment: unsupported,
+    comment: unsupported,
+    deleteComment: unsupported,
     ...overrides,
   } as LinearSDKLike;
 }
@@ -810,6 +813,76 @@ Deno.test("client adapter reports failed and empty comment creation", async () =
     Error,
     "commentCreate returned no comment",
   );
+});
+
+Deno.test("deleteComment refuses another author and records only confirmed own deletions", async () => {
+  const commentId = "676b2ed6-486a-4589-8a48-a56b8072a13c";
+  const args = model.methods.deleteComment.arguments.parse({ commentId });
+  const createdAt = new Date("2026-07-16T12:00:00.000Z");
+  let isMe = false;
+  let success = false;
+  const deleted: string[] = [];
+  const client = buildLinearClient(sdk({
+    comment: ({ id }) => {
+      assertEquals(id, commentId);
+      return Promise.resolve({
+        id,
+        body: "a".repeat(200) + "remaining text",
+        createdAt,
+        user: Promise.resolve({ name: "Ada", isMe }),
+        issue: Promise.resolve({ identifier: "ENG-42" }),
+      });
+    },
+    deleteComment: (id) => {
+      deleted.push(id);
+      return Promise.resolve({ success });
+    },
+  }));
+  const written: string[] = [];
+  const context = {
+    globalArgs: { apiKey: "k" },
+    logger: { info: () => {} },
+    writeResource: () => {
+      throw new Error("unexpected resource write");
+    },
+  };
+
+  await assertRejects(
+    () => deleteComment(client, context, args),
+    Error,
+    "the authenticated user is not the author",
+  );
+  assertEquals(deleted, []);
+
+  isMe = true;
+  await assertRejects(
+    () => deleteComment(client, context, args),
+    Error,
+    "commentDelete returned success=false",
+  );
+
+  success = true;
+  const { dataHandles } = await deleteComment(client, {
+    ...context,
+    writeResource: (spec, instance, data) => {
+      written.push(spec);
+      return Promise.resolve({ spec, instance, data });
+    },
+  }, args);
+  assertEquals(deleted, [commentId, commentId]);
+  assertEquals(written, ["deletedComment"]);
+  assertEquals(dataHandles[0].instance, commentId);
+  const { deletedAt, ...record } = model.resources.deletedComment.schema.parse(
+    dataHandles[0].data,
+  );
+  assertEquals(record, {
+    id: commentId,
+    issueIdentifier: "ENG-42",
+    authorName: "Ada",
+    createdAt: "2026-07-16T12:00:00.000Z",
+    bodyPreview: "a".repeat(200),
+  });
+  assertEquals(new Date(deletedAt).toISOString(), deletedAt);
 });
 
 // ── getIssue detail, uploads, id alias ────────────────────────────────

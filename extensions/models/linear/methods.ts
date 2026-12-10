@@ -944,6 +944,22 @@ export async function listComments(
   return { dataHandles: [handle] };
 }
 
+/** Delete a comment authored by the authenticated user and record the result. */
+export async function deleteComment(
+  client: LinearClient,
+  context: MethodContext,
+  args: { commentId: string },
+): Promise<MethodResult> {
+  context.logger.info(`Verifying ownership of comment ${args.commentId}`);
+  const comment = await client.deleteComment(args.commentId);
+  const handle = await context.writeResource("deletedComment", comment.id, {
+    ...comment,
+    deletedAt: new Date().toISOString(),
+  });
+  context.logger.info(`Deleted comment ${comment.id}`);
+  return { dataHandles: [handle] };
+}
+
 /** Post a markdown comment on an issue, then refresh the full thread. */
 export async function createComment(
   client: LinearClient,

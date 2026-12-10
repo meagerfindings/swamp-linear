@@ -6,6 +6,8 @@
  * @module
  */
 
+import type { Comment, Issue, User } from "npm:@linear/sdk@80.0.0";
+
 /** Flat representation of a Linear issue with resolved relations. */
 export interface IssueData {
   id: string;
@@ -366,6 +368,14 @@ export interface LinearSDKLike {
     success: boolean;
     comment: Promise<SDKCommentNode | undefined>;
   }>;
+  comment(input: { id: string }): Promise<
+    | (Pick<Comment, "id" | "body" | "createdAt"> & {
+      user?: Promise<Pick<User, "name" | "isMe">>;
+      issue?: Promise<Pick<Issue, "identifier">>;
+    })
+    | undefined
+  >;
+  deleteComment(id: string): Promise<{ success: boolean }>;
 }
 
 async function resolveComment(comment: SDKCommentNode): Promise<CommentData> {
@@ -525,6 +535,14 @@ export interface LinearClient {
   listComments(issueId: string): Promise<CommentData[]>;
   /** Post a markdown comment on an issue. */
   createComment(issueId: string, body: string): Promise<CommentData>;
+  /** Delete a comment only if Linear identifies its author as the viewer. */
+  deleteComment(id: string): Promise<{
+    id: string;
+    issueIdentifier: string;
+    authorName: string;
+    createdAt: string;
+    bodyPreview: string;
+  }>;
 }
 
 /** Build a {@link LinearClient} from a raw SDK instance. */
@@ -727,6 +745,33 @@ export function buildLinearClient(sdk: LinearSDKLike): LinearClient {
         throw new Error("Linear commentCreate returned no comment");
       }
       return resolveComment(comment);
+    },
+
+    async deleteComment(id) {
+      const comment = await sdk.comment({ id });
+      if (!comment) throw new Error(`No Linear comment ${id}`);
+      const author = await comment.user;
+      if (author?.isMe !== true) {
+        throw new Error(
+          `Refusing to delete comment ${id}: the authenticated user is not the author`,
+        );
+      }
+
+      const issue = await comment.issue;
+      const record = {
+        id: comment.id,
+        issueIdentifier: issue?.identifier ?? "",
+        authorName: author.name,
+        createdAt: isoDate(comment.createdAt),
+        bodyPreview: comment.body.slice(0, 200),
+      };
+      const payload = await sdk.deleteComment(comment.id);
+      if (!payload.success) {
+        throw new Error(
+          `Linear commentDelete returned success=false for ${id}`,
+        );
+      }
+      return record;
     },
   };
 }

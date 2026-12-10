@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@mgreten/linear"
-version: "2026.12.08.1"
+version: "2026.12.10.1"
 description: >
   Linear project management integration for swamp — issue CRUD with
   fail-closed verified deletion,

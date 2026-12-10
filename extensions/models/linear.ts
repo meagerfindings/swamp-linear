@@ -21,6 +21,7 @@ import {
   createEpic,
   createIssue,
   createMyIssue,
+  deleteComment,
   deleteIssue,
   downloadIssueUploads,
   getDocument,
@@ -248,6 +249,15 @@ const CommentThreadSchema = z.object({
   count: z.number(),
 });
 
+const DeletedCommentSchema = z.object({
+  id: z.string(),
+  issueIdentifier: z.string(),
+  authorName: z.string(),
+  createdAt: z.string(),
+  bodyPreview: z.string().max(200),
+  deletedAt: z.string(),
+});
+
 const IssueDeletionSchema = z.object({
   id: z.string().min(1),
   identifier: z.string().min(1),
@@ -269,14 +279,14 @@ function getClient(
 /**
  * Linear project management model for swamp.
  *
- * Provides 18 methods for managing Linear issues and reading teams, projects,
+ * Provides 19 methods for managing Linear issues and reading teams, projects,
  * documents, project resources, labels, comments, and workflow states.
  * Supports auto-assignment via viewer resolution, label attachment by name,
  * and full comment-thread sync.
  */
 export const model = {
   type: "@mgreten/linear",
-  version: "2026.12.08.1",
+  version: "2026.12.10.1",
   globalArguments: GlobalArgsSchema,
   // Additive releases leave globalArguments unchanged, so existing instances
   // migrate with their configuration untouched.
@@ -303,6 +313,11 @@ export const model = {
       toVersion: "2026.12.08.1",
       description:
         "getIssue adds comments, attachments, uploads, and a summary; add downloadIssueUploads; config unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => ({ ...old }),
+    },
+    {
+      toVersion: "2026.12.10.1",
+      description: "Add deletion of your own comments; config unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => ({ ...old }),
     },
   ],
@@ -360,6 +375,12 @@ export const model = {
       schema: CommentThreadSchema,
       lifetime: "infinite" as const,
       garbageCollection: 200,
+    },
+    deletedComment: {
+      description: "Record of a Linear comment deleted by its author",
+      schema: DeletedCommentSchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 20,
     },
     issueUploads: {
       description:
@@ -772,6 +793,20 @@ export const model = {
           getClient(context as MethodContext),
           context as MethodContext,
           args as { identifier: string; body: string },
+        ),
+    },
+
+    deleteComment: {
+      description:
+        "Permanently delete one of your own Linear comments by its UUID from listComments",
+      arguments: z.object({
+        commentId: z.uuid().describe("Comment UUID from listComments"),
+      }),
+      execute: (args: unknown, context: unknown): Promise<MethodResult> =>
+        deleteComment(
+          getClient(context as MethodContext),
+          context as MethodContext,
+          args as { commentId: string },
         ),
     },
   },

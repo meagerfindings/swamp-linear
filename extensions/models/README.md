@@ -94,6 +94,9 @@ swamp model method run my-linear listComments --input identifier="ENG-123"
 swamp model method run my-linear createComment \
   --input identifier="ENG-123" \
   --input body="Deployed in v1.2.3"
+
+# Permanently delete a comment you wrote (use its UUID from listComments)
+swamp model method run my-linear deleteComment --input commentId="<comment-uuid>"
 ```
 
 ## Global Arguments
@@ -256,6 +259,13 @@ Follows pagination to exhaustion. Writes one `commentThread` resource named
 Post a markdown `body` comment on an issue, then re-fetch and write the
 refreshed `commentThread` resource so consumers always read from one spec.
 
+### deleteComment
+
+Permanently delete a comment by its `commentId` UUID from `listComments`.
+Linear must confirm the API key's user wrote the comment. On success, the
+method writes a `deletedComment` record named by the comment UUID, including
+a preview of up to 200 characters. Run `listComments` to refresh the thread.
+
 ## Resources
 
 | Resource              | Description                                 | Lifetime | GC  |
@@ -269,6 +279,7 @@ refreshed `commentThread` resource so consumers always read from one spec.
 | `viewer`              | Authenticated Linear user                   | infinite | 5   |
 | `label`               | Issue label                                 | infinite | 100 |
 | `commentThread`       | Full comment thread on an issue             | infinite | 200 |
+| `deletedComment`      | Comment deletion record                     | infinite | 20  |
 | `issueUploads`        | Local paths and sizes of downloaded uploads | infinite | 50  |
 | `issueDeletion`       | Verified issue deletion audit               | infinite | 50  |
 
