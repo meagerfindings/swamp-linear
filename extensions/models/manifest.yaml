@@ -8,7 +8,8 @@ description: >
   (parent + child sub-issues), viewer auto-assignment, label management by
   name, comment threads, issue uploads (description, comments, attachments) with
   read-only download, document and project-resource retrieval, and
-  team/project/state listing via the official @linear/sdk.
+  team/project/state listing via the official @linear/sdk, with pre-flight
+  checks before every change.
 
 repository: https://github.com/meagerfindings/swamp-linear
 license: MIT

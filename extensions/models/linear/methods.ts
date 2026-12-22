@@ -8,6 +8,7 @@
  */
 
 import type {
+  IssueData,
   IssueDetailData,
   IssueFilter,
   LinearClient,
@@ -32,7 +33,11 @@ export interface DataHandle {
 /** Swamp method execution context. */
 export interface MethodContext {
   globalArgs: GlobalArgs;
-  logger: { info: (msg: string) => void; warning?: (msg: string) => void };
+  /** swamp fills `{name}` placeholders in a message from `props`. */
+  logger: {
+    info: (msg: string, props?: Record<string, unknown>) => void;
+    warning?: (msg: string, props?: Record<string, unknown>) => void;
+  };
   definition?: { name: string };
   repoDir?: string;
   readResource?: (
@@ -159,6 +164,63 @@ async function resolveStateId(
   return await cache.get(teamId)!;
 }
 
+/** Result of a swamp pre-flight check. */
+export interface CheckResult {
+  pass: boolean;
+  errors?: string[];
+}
+
+/** Policy check: a non-blank Linear API key is configured. */
+export function checkApiKey(globalArgs: GlobalArgs): CheckResult {
+  return globalArgs.apiKey?.trim() ? { pass: true } : {
+    pass: false,
+    errors: ["apiKey is empty; reference the Linear API key from a vault"],
+  };
+}
+
+/** Policy check: `defaultTeamId` is configured, for methods that need it. */
+export function checkDefaultTeam(globalArgs: GlobalArgs): CheckResult {
+  return globalArgs.defaultTeamId?.trim() ? { pass: true } : {
+    pass: false,
+    errors: [
+      "defaultTeamId is not configured; createMyIssue and addLabels need it",
+    ],
+  };
+}
+
+/**
+ * Live check: the API key authenticates with Linear. The key is redacted
+ * from the error in case Linear echoes it back.
+ */
+export async function checkAuthenticated(
+  client: LinearClient,
+  apiKey: string,
+): Promise<CheckResult> {
+  try {
+    await client.getViewer();
+    return { pass: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const detail = apiKey ? message.split(apiKey).join("[REDACTED]") : message;
+    return {
+      pass: false,
+      errors: [`Linear did not accept the API key: ${detail}`],
+    };
+  }
+}
+
+/** Log a created issue by identifier and state, never by its title. */
+function logCreatedIssue(context: MethodContext, issue: IssueData): void {
+  context.logger.info(
+    "Created issue {identifier} in state {stateName} ({stateId})",
+    {
+      identifier: issue.identifier,
+      stateName: issue.state?.name ?? "",
+      stateId: issue.state?.id ?? "",
+    },
+  );
+}
+
 /** Resolve the authenticated user's ID, name, and email. */
 export async function getViewer(
   client: LinearClient,
@@ -196,7 +258,8 @@ export async function createMyIssue(
 
   const viewer = await client.getViewer();
   context.logger.info(
-    `Creating issue in team ${teamId} with state ${stateId}, assigned to ${viewer.name}`,
+    "Creating issue in team {teamId} with state {stateId}, assigned to the authenticated user",
+    { teamId, stateId },
   );
 
   const projectId = args.projectId || context.globalArgs.defaultProjectId ||
@@ -232,6 +295,7 @@ export async function createMyIssue(
     assigneeId: viewer.id,
     labelIds,
   });
+  logCreatedIssue(context, issue);
 
   const handle = await context.writeResource(
     "issue",
@@ -380,6 +444,9 @@ export async function downloadIssueUploads(
   args: { identifier: string; directory: string },
   fetchImpl: FetchLike = fetch,
 ): Promise<MethodResult> {
+  context.logger.info("Downloading uploads for issue {identifier}", {
+    identifier: args.identifier,
+  });
   const issue = await client.getIssueDetail(args.identifier);
   const directory = args.directory.startsWith("/")
     ? args.directory
@@ -472,7 +539,13 @@ export async function updateIssue(
     projectId?: string;
   },
 ): Promise<MethodResult> {
-  context.logger.info(`Updating issue ${args.identifier}`);
+  const fields = Object.keys(args).filter((k) =>
+    k !== "identifier" && args[k as keyof typeof args] !== undefined
+  );
+  context.logger.info("Updating issue {identifier} fields {fields}", {
+    identifier: args.identifier,
+    fields: fields.join(", "),
+  });
 
   const existing = await client.getIssue(args.identifier);
 
@@ -485,6 +558,10 @@ export async function updateIssue(
   if (args.projectId !== undefined) input.projectId = args.projectId;
 
   const updated = await client.updateIssue(existing.id, input);
+  context.logger.info("Updated issue {identifier} fields {fields}", {
+    identifier: updated.identifier,
+    fields: fields.join(", "),
+  });
   const handle = await context.writeResource(
     "issue",
     updated.id,
@@ -520,7 +597,9 @@ export async function deleteIssue(
         `Refusing deletion replay for ${args.identifier}: stored evidence does not match the requested issue and team`,
       );
     }
-    context.logger.info(`Issue ${args.identifier} was already deleted`);
+    context.logger.info("Issue {identifier} was already deleted", {
+      identifier: args.identifier,
+    });
     const handle = await context.writeResource(
       "issueDeletion",
       evidenceName,
@@ -529,7 +608,9 @@ export async function deleteIssue(
     return { dataHandles: [handle] };
   }
 
-  context.logger.info(`Verifying issue ${args.identifier} for deletion`);
+  context.logger.info("Verifying issue {identifier} for deletion", {
+    identifier: args.identifier,
+  });
   const issue = await client.getIssue(args.identifier);
   if (issue.identifier !== args.identifier) {
     throw new Error(
@@ -556,7 +637,9 @@ export async function deleteIssue(
       deletedAt,
     },
   );
-  context.logger.info(`Deleted issue ${issue.identifier}`);
+  context.logger.info("Deleted issue {identifier}", {
+    identifier: issue.identifier,
+  });
   return { dataHandles: [handle] };
 }
 
@@ -610,9 +693,10 @@ export async function addLabels(
   }
 
   const labelNames = args.labels.split(",").map((s) => s.trim());
-  context.logger.info(
-    `Adding labels [${labelNames.join(", ")}] to ${args.identifier}`,
-  );
+  context.logger.info("Adding labels {labels} to issue {identifier}", {
+    labels: labelNames.join(", "),
+    identifier: args.identifier,
+  });
 
   const existing = await client.getIssue(args.identifier);
   const allLabels = await client.listLabels(teamId);
@@ -637,6 +721,10 @@ export async function addLabels(
   const mergedIds = [...new Set([...existingLabelIds, ...newLabelIds])];
   const updated = await client.updateIssue(existing.id, {
     labelIds: mergedIds,
+  });
+  context.logger.info("Issue {identifier} now has {count} label(s)", {
+    identifier: updated.identifier,
+    count: updated.labels.length,
   });
   const handle = await context.writeResource(
     "issue",
@@ -697,10 +785,20 @@ export async function createIssue(
   }
   const stateId = await resolveStateId(client, teamId, args.stateId);
 
-  const parentNote = args.parentId ? ` under parent ${args.parentId}` : "";
-  context.logger.info(
-    `Creating issue in team ${teamId} with state ${stateId}${parentNote}`,
-  );
+  if (args.parentId) {
+    context.logger.info(
+      "Creating issue in team {teamId} with state {stateId} under parent {parentId}",
+      { teamId, stateId, parentId: args.parentId },
+    );
+  } else {
+    context.logger.info(
+      "Creating issue in team {teamId} with state {stateId}",
+      {
+        teamId,
+        stateId,
+      },
+    );
+  }
 
   const issue = await client.createIssue({
     title: args.title,
@@ -713,6 +811,7 @@ export async function createIssue(
     parentId: args.parentId,
     estimate: args.estimate,
   });
+  logCreatedIssue(context, issue);
 
   const handle = await context.writeResource(
     "issue",
@@ -786,8 +885,8 @@ export async function createEpic(
   }
 
   context.logger.info(
-    `Creating epic in team ${teamId} with state ${parentStateId} and ` +
-      `${args.children.length} child issue(s)`,
+    "Creating epic in team {teamId} with state {stateId} and {count} child issue(s)",
+    { teamId, stateId: parentStateId, count: args.children.length },
   );
 
   const parent = await client.createIssue({
@@ -826,8 +925,8 @@ export async function createEpic(
   }
 
   context.logger.info(
-    `Epic ${parent.identifier} created with ${handles.length - 1} child ` +
-      `issue(s)`,
+    "Created epic {identifier} with {count} child issue(s)",
+    { identifier: parent.identifier, count: handles.length - 1 },
   );
   return { dataHandles: handles };
 }
@@ -1024,13 +1123,17 @@ export async function deleteComment(
   context: MethodContext,
   args: { commentId: string },
 ): Promise<MethodResult> {
-  context.logger.info(`Verifying ownership of comment ${args.commentId}`);
+  context.logger.info("Verifying ownership of comment {commentId}", {
+    commentId: args.commentId,
+  });
   const comment = await client.deleteComment(args.commentId);
   const handle = await context.writeResource("deletedComment", comment.id, {
     ...comment,
     deletedAt: new Date().toISOString(),
   });
-  context.logger.info(`Deleted comment ${comment.id}`);
+  context.logger.info("Deleted comment {commentId}", {
+    commentId: comment.id,
+  });
   return { dataHandles: [handle] };
 }
 
@@ -1040,11 +1143,16 @@ export async function createComment(
   context: MethodContext,
   args: { identifier: string; body: string },
 ): Promise<MethodResult> {
-  context.logger.info(`Posting comment on issue ${args.identifier}`);
+  context.logger.info("Posting comment on issue {identifier}", {
+    identifier: args.identifier,
+  });
 
   const issue = await client.getIssue(args.identifier);
   const created = await client.createComment(issue.id, args.body);
-  context.logger.info(`Created comment ${created.id}`);
+  context.logger.info("Created comment {commentId} on issue {identifier}", {
+    commentId: created.id,
+    identifier: issue.identifier,
+  });
 
   const comments = await client.listComments(issue.id);
   const handle = await context.writeResource(

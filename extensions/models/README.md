@@ -179,11 +179,12 @@ each matching issue as an `issue` resource.
 ### addLabels
 
 Attach labels to an issue by name. Resolves label names to IDs via the team's
-label list and merges with existing labels (additive).
+full label list (every page) and merges with existing labels (additive).
 
 ### listLabels
 
-List available labels for a team. Writes each label as a `label` resource.
+List available labels for a team, reading every page. Writes each label as a
+`label` resource.
 
 ### createIssue
 
@@ -240,12 +241,14 @@ recreate the whole epic.
 
 ### listTeams
 
-List all Linear teams. Writes each team as a `team` resource.
+List all Linear teams, reading every page. Writes each team as a `team`
+resource.
 
 ### listProjects
 
-List projects, optionally filtered by team or name substring. Writes each
-project as a `project` resource.
+List projects, optionally filtered by team or name substring. Every page is
+read before the name filter applies. Writes each project as a `project`
+resource.
 
 ### getDocument
 
@@ -285,6 +288,29 @@ Permanently delete a comment by its `commentId` UUID from `listComments`.
 Linear must confirm the API key's user wrote the comment. On success, the
 method writes a `deletedComment` record named by the comment UUID, including
 a preview of up to 200 characters. Run `listComments` to refresh the thread.
+
+## Pre-flight Checks
+
+swamp runs these before every method except the `get…` and `list…` reads.
+Methods still validate their own inputs before writing, so skipping checks is
+safe.
+
+| Check                  | Label    | Runs before                        | Verifies                                |
+| ---------------------- | -------- | ---------------------------------- | --------------------------------------- |
+| `linear-api-key`       | `policy` | every non-read method              | `apiKey` is set and not blank           |
+| `linear-default-team`  | `policy` | `createMyIssue`, `addLabels`       | `defaultTeamId` is set                  |
+| `linear-authenticated` | `live`   | every non-read method              | Linear accepts the key (reads `viewer`) |
+
+The live check redacts the key from its error. Skip it offline with
+`--skip-check-label live`, or run all checks without changing anything with
+`swamp model validate <name>`.
+
+## Logging
+
+Methods that change Linear log an entry and a completion line with swamp's
+structured placeholders. They name issue identifiers, teams, state IDs, comment
+IDs, and changed field names, never issue titles, descriptions, or comment
+bodies.
 
 ## Resources
 

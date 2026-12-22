@@ -14,9 +14,16 @@ import { z } from "npm:zod@4";
 import { LinearClient as LinearSDKClient } from "npm:@linear/sdk@80.0.0";
 import { buildLinearClient } from "./linear/client.ts";
 import type { LinearSDKLike } from "./linear/client.ts";
-import type { MethodContext, MethodResult } from "./linear/methods.ts";
+import type {
+  GlobalArgs,
+  MethodContext,
+  MethodResult,
+} from "./linear/methods.ts";
 import {
   addLabels,
+  checkApiKey,
+  checkAuthenticated,
+  checkDefaultTeam,
   createComment,
   createEpic,
   createIssue,
@@ -270,13 +277,26 @@ const IssueDeletionSchema = z.object({
 });
 
 function getClient(
-  context: MethodContext,
+  context: { globalArgs: { apiKey: string } },
 ): ReturnType<typeof buildLinearClient> {
   const sdk = new LinearSDKClient({
     apiKey: context.globalArgs.apiKey,
   }) as unknown as LinearSDKLike;
   return buildLinearClient(sdk);
 }
+
+/** Methods swamp runs pre-flight checks before: every method but the reads. */
+export const PREFLIGHT_METHODS: string[] = [
+  "createMyIssue",
+  "downloadIssueUploads",
+  "updateIssue",
+  "deleteIssue",
+  "addLabels",
+  "createIssue",
+  "createEpic",
+  "createComment",
+  "deleteComment",
+];
 
 /**
  * Linear project management model for swamp.
@@ -325,7 +345,7 @@ export const model = {
     {
       toVersion: "2026.12.22.1",
       description:
-        "createIssue, createMyIssue, and createEpic default to the team's Backlog state; createMyIssue accepts stateId; listStates reads every page; config unchanged",
+        "createIssue, createMyIssue, and createEpic default to the team's Backlog state; createMyIssue accepts stateId; list methods read every page; pre-flight checks and completion logs for mutating methods; config unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => ({ ...old }),
     },
   ],
@@ -402,6 +422,32 @@ export const model = {
       schema: IssueDeletionSchema,
       lifetime: "infinite" as const,
       garbageCollection: 50,
+    },
+  },
+  // swamp runs pre-flight checks before every method except get/list-style
+  // reads; these are those methods. Each method still validates its own
+  // inputs before writing, so skipping checks is safe.
+  checks: {
+    "linear-api-key": {
+      description: "A non-blank Linear API key is configured",
+      labels: ["policy"],
+      appliesTo: PREFLIGHT_METHODS,
+      execute: (context: { globalArgs: GlobalArgs }) =>
+        Promise.resolve(checkApiKey(context.globalArgs)),
+    },
+    "linear-default-team": {
+      description: "defaultTeamId is configured for methods that require it",
+      labels: ["policy"],
+      appliesTo: ["createMyIssue", "addLabels"],
+      execute: (context: { globalArgs: GlobalArgs }) =>
+        Promise.resolve(checkDefaultTeam(context.globalArgs)),
+    },
+    "linear-authenticated": {
+      description: "The API key authenticates with Linear before any change",
+      labels: ["live"],
+      appliesTo: PREFLIGHT_METHODS,
+      execute: (context: { globalArgs: GlobalArgs }) =>
+        checkAuthenticated(getClient(context), context.globalArgs.apiKey),
     },
   },
   methods: {

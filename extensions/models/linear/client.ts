@@ -343,17 +343,17 @@ export interface LinearSDKLike {
     nodes: SDKIssueNode[];
     pageInfo: { hasNextPage: boolean; endCursor: string };
   }>;
-  teams(): Promise<{ nodes: Array<{ id: string; name: string; key: string }> }>;
+  teams(): Promise<SDKConnection<{ id: string; name: string; key: string }>>;
   team(
     id: string,
   ): Promise<{
     projects(): Promise<
-      { nodes: Array<{ id: string; name: string; state: string }> }
+      SDKConnection<{ id: string; name: string; state: string }>
     >;
   }>;
   project(id: string): Promise<SDKProjectNode>;
   projects(): Promise<
-    { nodes: Array<{ id: string; name: string; state: string }> }
+    SDKConnection<{ id: string; name: string; state: string }>
   >;
   document(id: string): Promise<SDKDocumentNode>;
   workflowStates(opts?: unknown): Promise<
@@ -361,9 +361,7 @@ export interface LinearSDKLike {
   >;
   issueLabels(opts: {
     filter: Record<string, unknown>;
-  }): Promise<{
-    nodes: Array<{ id: string; name: string; color: string }>;
-  }>;
+  }): Promise<SDKConnection<{ id: string; name: string; color: string }>>;
   createComment(input: { issueId: string; body: string }): Promise<{
     success: boolean;
     comment: Promise<SDKCommentNode | undefined>;
@@ -641,22 +639,17 @@ export function buildLinearClient(sdk: LinearSDKLike): LinearClient {
     },
 
     async listTeams(): Promise<TeamData[]> {
-      const conn = await sdk.teams();
-      return conn.nodes.map((t) => ({ id: t.id, name: t.name, key: t.key }));
+      const teams = await allConnectionNodes(await sdk.teams());
+      return teams.map((t) => ({ id: t.id, name: t.name, key: t.key }));
     },
 
     async listProjects(teamId?: string): Promise<ProjectData[]> {
-      if (teamId) {
-        const team = await sdk.team(teamId);
-        const conn = await team.projects();
-        return conn.nodes.map((p) => ({
-          id: p.id,
-          name: p.name,
-          state: p.state,
-        }));
-      }
-      const conn = await sdk.projects();
-      return conn.nodes.map((p) => ({
+      const projects = await allConnectionNodes(
+        teamId
+          ? await (await sdk.team(teamId)).projects()
+          : await sdk.projects(),
+      );
+      return projects.map((p) => ({
         id: p.id,
         name: p.name,
         state: p.state,
@@ -723,10 +716,12 @@ export function buildLinearClient(sdk: LinearSDKLike): LinearClient {
     },
 
     async listLabels(teamId: string): Promise<LabelData[]> {
-      const conn = await sdk.issueLabels({
-        filter: { team: { id: { eq: teamId } } },
-      });
-      return conn.nodes.map((l) => ({
+      const labels = await allConnectionNodes(
+        await sdk.issueLabels({
+          filter: { team: { id: { eq: teamId } } },
+        }),
+      );
+      return labels.map((l) => ({
         id: l.id,
         name: l.name,
         color: l.color,

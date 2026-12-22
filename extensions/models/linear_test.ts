@@ -204,6 +204,14 @@ Deno.test("client adapter forwards sub-issue parent and estimate to the SDK", as
 
 type FakeState = { id: string; name: string; type: string };
 
+/** Fill `{name}` placeholders from props, as swamp's logger does. */
+function render(msg: string, props: Record<string, unknown> = {}): string {
+  return msg.replace(
+    /\{(\w+)\}/g,
+    (whole, key: string) => key in props ? String(props[key]) : whole,
+  );
+}
+
 /**
  * A client whose teams list their workflow states over one or more pages (an
  * Error entry makes that page's fetch fail). It records each state lookup and
@@ -256,7 +264,10 @@ function backlogClient(
   }));
   const context = {
     globalArgs: { apiKey: "k", defaultTeamId: "team-1" },
-    logger: { info: (msg: string) => logs.push(msg) },
+    logger: {
+      info: (msg: string, props?: Record<string, unknown>) =>
+        logs.push(render(msg, props)),
+    },
     writeResource: (spec: string, instance: string) =>
       Promise.resolve({ spec, instance, data: {} }),
   };
@@ -279,6 +290,11 @@ Deno.test("createIssue and createMyIssue default to the target team's Backlog, n
   // Logs name the resolved state, never the issue title.
   assertEquals(t.logs.some((l) => l.includes("Secret title")), false);
   assertEquals(t.logs.filter((l) => l.includes("t1-backlog")).length, 2);
+  // Each create logs its completion by identifier.
+  assertEquals(
+    t.logs.filter((l) => l.startsWith("Created issue ENG-42")).length,
+    3,
+  );
 });
 
 Deno.test("the Backlog lookup reads every page of the team's states", async () => {
@@ -673,30 +689,126 @@ Deno.test("client adapter builds nested issue filters and forwards pagination", 
   });
 });
 
-Deno.test("client adapter chooses team-scoped and global project sources", async () => {
+/**
+ * A paginated SDK connection over the given pages, in order. An Error entry
+ * makes that page's fetch fail.
+ */
+type FakePage<T> = {
+  nodes: T[];
+  pageInfo: { hasNextPage: boolean; endCursor: string };
+  fetchNext: () => Promise<FakePage<T>>;
+};
+
+function pages<T>(...entries: Array<T[] | Error>): Promise<FakePage<T>> {
+  const at = (i: number): Promise<FakePage<T>> => {
+    const entry = entries[i];
+    if (entry instanceof Error) return Promise.reject(entry);
+    return Promise.resolve({
+      nodes: entry,
+      pageInfo: { hasNextPage: i < entries.length - 1, endCursor: `c${i}` },
+      fetchNext: () => at(i + 1),
+    });
+  };
+  return at(0);
+}
+
+Deno.test("client adapter reads every page of team-scoped and global projects", async () => {
   let teamRequested = "";
   const client = buildLinearClient(sdk({
     team: (id) => {
       teamRequested = id;
       return Promise.resolve({
         projects: () =>
-          Promise.resolve({
-            nodes: [{ id: "p1", name: "Scoped", state: "started" }],
-          }),
+          pages(
+            [{ id: "p1", name: "Scoped", state: "started" }],
+            [{ id: "p3", name: "Scoped later", state: "backlog" }],
+          ),
       });
     },
     projects: () =>
-      Promise.resolve({
-        nodes: [{ id: "p2", name: "Global", state: "planned" }],
-      }),
+      pages(
+        [{ id: "p2", name: "Global", state: "planned" }],
+        [{ id: "p4", name: "Global later", state: "completed" }],
+      ),
   }));
   assertEquals(await client.listProjects("team-1"), [
     { id: "p1", name: "Scoped", state: "started" },
+    { id: "p3", name: "Scoped later", state: "backlog" },
   ]);
   assertEquals(teamRequested, "team-1");
   assertEquals(await client.listProjects(), [
     { id: "p2", name: "Global", state: "planned" },
+    { id: "p4", name: "Global later", state: "completed" },
   ]);
+});
+
+Deno.test("client adapter reads every page of teams and of the team's labels", async () => {
+  let labelFilter: unknown;
+  const client = buildLinearClient(sdk({
+    teams: () =>
+      pages(
+        [{ id: "t1", name: "One", key: "ONE" }],
+        [{ id: "t2", name: "Two", key: "TWO" }],
+      ),
+    issueLabels: (opts) => {
+      labelFilter = opts.filter;
+      return pages(
+        [{ id: "l1", name: "Bug", color: "#f00" }],
+        [{ id: "l2", name: "Marketing", color: "#0f0" }],
+      );
+    },
+  }));
+  assertEquals((await client.listTeams()).map((t) => t.key), ["ONE", "TWO"]);
+  assertEquals((await client.listLabels("team-1")).map((l) => l.name), [
+    "Bug",
+    "Marketing",
+  ]);
+  // The team filter is unchanged.
+  assertEquals(labelFilter, { team: { id: { eq: "team-1" } } });
+});
+
+Deno.test("a failed later page fails the list instead of returning a partial one", async () => {
+  const failing = new Error("page two timed out");
+  const client = buildLinearClient(sdk({
+    teams: () => pages([{ id: "t1", name: "One", key: "ONE" }], failing),
+    projects: () => pages([{ id: "p1", name: "P", state: "started" }], failing),
+    issueLabels: () =>
+      pages([{ id: "l1", name: "Bug", color: "#f00" }], failing),
+  }));
+  await assertRejects(() => client.listTeams(), Error, "page two timed out");
+  await assertRejects(() => client.listProjects(), Error, "page two timed out");
+  await assertRejects(
+    () => client.listLabels("team-1"),
+    Error,
+    "page two timed out",
+  );
+});
+
+Deno.test("listProjects keeps its name filter across pages", async () => {
+  const written: string[] = [];
+  const client = buildLinearClient(sdk({
+    team: () =>
+      Promise.resolve({
+        projects: () =>
+          pages(
+            [{ id: "p1", name: "Marketing Suite Bugs", state: "backlog" }],
+            [
+              { id: "p2", name: "Payroll", state: "started" },
+              { id: "p3", name: "Marketing Suite Wins", state: "backlog" },
+            ],
+          ),
+      }),
+  }));
+  const { listProjects } = await import("./linear/methods.ts");
+  await listProjects(client, {
+    globalArgs: { apiKey: "k", defaultTeamId: "team-1" },
+    logger: { info: () => {} },
+    writeResource: (spec: string, instance: string) => {
+      written.push(instance);
+      return Promise.resolve({ spec, instance, data: {} });
+    },
+  }, { filter: "Marketing" });
+  assertEquals(written, ["p1", "p3"]);
 });
 
 Deno.test("client adapter resolves a document URL to its slug ID", async () => {
@@ -1364,4 +1476,180 @@ Deno.test("safeFileName strips paths and deduplicates case-insensitively", async
   assertEquals(safeFileName("REPORT.csv", taken), "REPORT-2.csv");
   assertEquals(safeFileName(".hidden", taken), "hidden");
   assertEquals(safeFileName("", taken), "upload");
+});
+
+/** Context with a recording, placeholder-filling logger. */
+function loggingContext(globalArgs: Record<string, string> = {
+  apiKey: "k",
+  defaultTeamId: "team-1",
+}) {
+  const logs: string[] = [];
+  return {
+    logs,
+    context: {
+      globalArgs: globalArgs as { apiKey: string; defaultTeamId?: string },
+      logger: {
+        info: (msg: string, props?: Record<string, unknown>) =>
+          logs.push(render(msg, props)),
+      },
+      writeResource: (spec: string, instance: string) =>
+        Promise.resolve({ spec, instance, data: {} }),
+    },
+  };
+}
+
+Deno.test("createMyIssue and addLabels find labels on a later page", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const client = buildLinearClient(sdk({
+    workflowStates: () =>
+      pages([{ id: "b", name: "Backlog", type: "backlog", color: "#000" }]),
+    issueLabels: () =>
+      pages(
+        [{ id: "l1", name: "Bug", color: "#f00" }],
+        [{ id: "l2", name: "Marketing", color: "#0f0" }],
+      ),
+    issue: () => Promise.resolve(issueNode()),
+    createIssue: (input) => {
+      seen.push(input as unknown as Record<string, unknown>);
+      return Promise.resolve({
+        success: true,
+        issue: Promise.resolve(issueNode()),
+      });
+    },
+    updateIssue: (_id, input) => {
+      seen.push(input as unknown as Record<string, unknown>);
+      return Promise.resolve({
+        success: true,
+        issue: Promise.resolve(issueNode()),
+      });
+    },
+  }));
+  const { createMyIssue, addLabels } = await import("./linear/methods.ts");
+  const { context } = loggingContext();
+
+  await createMyIssue(client, context, { title: "T", labels: "marketing" });
+  await addLabels(client, context, {
+    identifier: "ENG-42",
+    labels: "Marketing",
+  });
+
+  assertEquals(seen[0].labelIds, ["l2"]);
+  // addLabels keeps the issue's existing label and adds the later-page one.
+  assertEquals(seen[1].labelIds, ["label-1", "l2"]);
+});
+
+Deno.test("mutating methods log entry and completion without titles, descriptions, or bodies", async () => {
+  const client = buildLinearClient(sdk({
+    issue: () => Promise.resolve({ ...issueNode(), comments: () => page([]) }),
+    updateIssue: () =>
+      Promise.resolve({
+        success: true,
+        issue: Promise.resolve(issueNode()),
+      }),
+    issueLabels: () => pages([{ id: "l2", name: "Bug", color: "#f00" }]),
+    createComment: () =>
+      Promise.resolve({
+        success: true,
+        comment: Promise.resolve({
+          id: "comment-9",
+          body: "Secret body",
+          createdAt: new Date("2026-12-22T00:00:00Z"),
+          user: Promise.resolve({ id: "u", name: "Ada", isMe: true }),
+          botActor: undefined,
+        }),
+      }),
+  }));
+  const { updateIssue, addLabels, createComment } = await import(
+    "./linear/methods.ts"
+  );
+  const { context, logs } = loggingContext();
+
+  await updateIssue(client, context, {
+    identifier: "ENG-42",
+    title: "Secret title",
+    description: "Secret description",
+  });
+  await addLabels(client, context, { identifier: "ENG-42", labels: "Bug" });
+  await createComment(client, context, {
+    identifier: "ENG-42",
+    body: "Secret body",
+  });
+
+  assertEquals(logs, [
+    "Updating issue ENG-42 fields title, description",
+    "Updated issue ENG-42 fields title, description",
+    "Adding labels Bug to issue ENG-42",
+    "Issue ENG-42 now has 1 label(s)",
+    "Posting comment on issue ENG-42",
+    "Created comment comment-9 on issue ENG-42",
+  ]);
+});
+
+Deno.test("pre-flight checks cover every method swamp runs them for", async () => {
+  const { PREFLIGHT_METHODS } = await import("./linear.ts");
+  // swamp skips checks for methods named like reads and lists.
+  const expected = Object.keys(model.methods)
+    .filter((m) => !/^(get|read|describe|show|list|search|find)/i.test(m))
+    .sort();
+  assertEquals([...PREFLIGHT_METHODS].sort(), expected);
+
+  const checks = model.checks;
+  assertEquals(checks["linear-api-key"].labels, ["policy"]);
+  assertEquals(checks["linear-api-key"].appliesTo, PREFLIGHT_METHODS);
+  assertEquals(checks["linear-authenticated"].labels, ["live"]);
+  assertEquals(checks["linear-authenticated"].appliesTo, PREFLIGHT_METHODS);
+  assertEquals(checks["linear-default-team"].labels, ["policy"]);
+  assertEquals(checks["linear-default-team"].appliesTo, [
+    "createMyIssue",
+    "addLabels",
+  ]);
+});
+
+Deno.test("policy checks fail on a blank key or a missing default team", async () => {
+  const checks = model.checks;
+  const run = (name: keyof typeof checks, globalArgs: Record<string, string>) =>
+    checks[name].execute({
+      globalArgs: globalArgs as { apiKey: string; defaultTeamId?: string },
+    });
+
+  assertEquals(
+    (await run("linear-api-key", { apiKey: "lin_api_x" })).pass,
+    true,
+  );
+  assertEquals((await run("linear-api-key", { apiKey: "  " })).pass, false);
+  assertEquals(
+    (await run("linear-default-team", { apiKey: "k", defaultTeamId: "t" }))
+      .pass,
+    true,
+  );
+  assertEquals(
+    (await run("linear-default-team", { apiKey: "k" })).pass,
+    false,
+  );
+  assertEquals(
+    (await run("linear-default-team", { apiKey: "k", defaultTeamId: " " }))
+      .pass,
+    false,
+  );
+});
+
+Deno.test("the live check passes when Linear accepts the key and redacts it when not", async () => {
+  const { checkAuthenticated } = await import("./linear/methods.ts");
+
+  const accepted = await checkAuthenticated(buildLinearClient(sdk()), "key");
+  assertEquals(accepted, { pass: true });
+
+  const rejecting = buildLinearClient(sdk({
+    get viewer() {
+      return Promise.reject(
+        new Error("Authentication required: lin_api_secret123 is invalid"),
+      );
+    },
+  }));
+  const refused = await checkAuthenticated(rejecting, "lin_api_secret123");
+  assertEquals(refused.pass, false);
+  assertEquals(
+    refused.errors,
+    ["Linear did not accept the API key: Authentication required: [REDACTED] is invalid"],
+  );
 });
