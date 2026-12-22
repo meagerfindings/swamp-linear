@@ -2,6 +2,7 @@
 
 import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@1";
 import { model } from "./linear.ts";
+import { parseLinearError } from "npm:@linear/sdk@80.0.0";
 import { buildLinearClient, type LinearSDKLike } from "./linear/client.ts";
 import { deleteComment } from "./linear/methods.ts";
 
@@ -1314,7 +1315,10 @@ function recordingContext() {
     context: {
       globalArgs: { apiKey: "lin_api_secret" },
       definition: { name: "my-linear" },
-      logger: { info: (msg: string) => logged.push(msg) },
+      logger: {
+        info: (msg: string, props?: Record<string, unknown>) =>
+          logged.push(render(msg, props)),
+      },
       writeResource: (
         spec: string,
         instance: string,
@@ -1356,8 +1360,10 @@ Deno.test("getIssue records comments, attachments, and deduplicated uploads, and
   const text = logged.join("\n");
   assertEquals(text.includes("Bo: Video: [IMG_2009.mov]"), true);
   assertEquals(text.includes("⏎ second line"), true);
-  // swamp's logger reads {name} as a placeholder, so braces are doubled.
-  assertEquals(text.includes("{{braces}}"), true);
+  // Issue text goes in as a placeholder value, so its braces stay literal
+  // instead of being read as a template.
+  assertEquals(text.includes("{braces}"), true);
+  assertEquals(text.includes("{{braces}}"), false);
   assertEquals(
     text.includes(
       "downloadIssueUploads --input identifier=ENG-42 --input directory=<dir>",
@@ -1633,23 +1639,151 @@ Deno.test("policy checks fail on a blank key or a missing default team", async (
   );
 });
 
-Deno.test("the live check passes when Linear accepts the key and redacts it when not", async () => {
+Deno.test("the live check passes when Linear accepts the key", async () => {
   const { checkAuthenticated } = await import("./linear/methods.ts");
-
-  const accepted = await checkAuthenticated(buildLinearClient(sdk()), "key");
-  assertEquals(accepted, { pass: true });
-
-  const rejecting = buildLinearClient(sdk({
-    get viewer() {
-      return Promise.reject(
-        new Error("Authentication required: lin_api_secret123 is invalid"),
-      );
-    },
-  }));
-  const refused = await checkAuthenticated(rejecting, "lin_api_secret123");
-  assertEquals(refused.pass, false);
   assertEquals(
-    refused.errors,
-    ["Linear did not accept the API key: Authentication required: [REDACTED] is invalid"],
+    await checkAuthenticated(buildLinearClient(sdk()), "key"),
+    { pass: true },
   );
+});
+
+/**
+ * Build an error the way @linear/sdk does from a failed request. The raw
+ * shape is what Linear sends; the SDK's declared input type is narrower.
+ */
+const linearError = (raw: unknown) =>
+  parseLinearError(raw as Parameters<typeof parseLinearError>[0]);
+
+Deno.test("the live check calls a key rejected only when Linear proves it", async () => {
+  const { checkAuthenticated } = await import("./linear/methods.ts");
+  const key = "lin_api_secret123";
+  // Errors built the way @linear/sdk builds them from a failed request.
+  const cases: Array<[string, unknown, string]> = [
+    [
+      "HTTP 401",
+      linearError({
+        message: `GraphQL Error (Code: 401): ${key} is not valid`,
+        response: { status: 401 },
+      }),
+      "Linear rejected the API key (HTTP 401): GraphQL Error (Code: 401): [REDACTED] is not valid",
+    ],
+    [
+      "authentication-typed GraphQL error",
+      linearError({
+        response: {
+          status: 400,
+          errors: [{
+            message: "Authentication required, not authenticated",
+            extensions: { type: "authentication error" },
+          }],
+        },
+      }),
+      "Linear rejected the API key (HTTP 400): Authentication required, not authenticated",
+    ],
+    [
+      "403",
+      linearError({ message: "Forbidden", response: { status: 403 } }),
+      "Linear accepted the request but denied access (HTTP 403); check the key's permissions: Forbidden",
+    ],
+    [
+      "429",
+      linearError({ message: "Too many", response: { status: 429 } }),
+      "Linear rate-limited the check (HTTP 429); the key was not verified, retry later: Too many",
+    ],
+    [
+      "500",
+      linearError({ message: "Oops", response: { status: 500 } }),
+      "Linear returned a server error (HTTP 500); the key was not verified, retry later: Oops",
+    ],
+    [
+      "503",
+      linearError({ message: "Unavailable", response: { status: 503 } }),
+      "Linear returned a server error (HTTP 503); the key was not verified, retry later: Unavailable",
+    ],
+    [
+      "network failure",
+      linearError(new TypeError("fetch failed")),
+      "Could not get a response from Linear (network error or timeout); the key was not verified: Fetch failed",
+    ],
+    [
+      // The SDK types any other 4xx as an authentication error; that is a
+      // guess, so it must not be reported as a rejected key.
+      "plain 400",
+      linearError({ message: "Bad request", response: { status: 400 } }),
+      "The Linear check failed for an unrecognized reason (HTTP 400); the key was not verified: Bad request",
+    ],
+    [
+      "non-Linear error carrying another token",
+      new Error("boom lin_oauth_abcDEF123 and lin_api_secret123"),
+      "Could not get a response from Linear (network error or timeout); the key was not verified: boom [REDACTED] and [REDACTED]",
+    ],
+  ];
+
+  for (const [name, error, expected] of cases) {
+    const client = buildLinearClient(sdk({
+      get viewer() {
+        return Promise.reject(error);
+      },
+    }));
+    const result = await checkAuthenticated(client, key);
+    assertEquals(result, { pass: false, errors: [expected] }, name);
+    assertEquals(JSON.stringify(result).includes("secret123"), false, name);
+  }
+});
+
+Deno.test("read and list methods log with placeholders and name filters, not values", async () => {
+  const client = buildLinearClient(sdk({
+    viewer: Promise.resolve({ id: "user-1", name: "Ada", email: "ada@test" }),
+    issues: () => page([]),
+    issueLabels: () => pages([{ id: "l1", name: "Bug", color: "#f00" }]),
+    teams: () => pages([{ id: "t1", name: "One", key: "ONE" }]),
+    team: () =>
+      Promise.resolve({
+        projects: () => pages([{ id: "p1", name: "P", state: "started" }]),
+      }),
+    workflowStates: () =>
+      pages([{ id: "s", name: "Backlog", type: "backlog", color: "#000" }]),
+  }));
+  const methods = await import("./linear/methods.ts");
+  const raw: string[] = [];
+  const { context, logs } = loggingContext();
+  const recording = {
+    ...context,
+    logger: {
+      info: (msg: string, props?: Record<string, unknown>) => {
+        raw.push(msg);
+        context.logger.info(msg, props);
+      },
+    },
+  };
+
+  await methods.listIssues(client, recording, {
+    assignedToMe: true,
+    labelName: "Secret label",
+    projectId: "project-secret",
+  });
+  await methods.listLabels(client, recording, {});
+  await methods.listTeams(client, recording);
+  await methods.listProjects(client, recording, {});
+  await methods.listStates(client, recording, {});
+
+  assertEquals(logs.slice(0, 2), [
+    "Listing issues filtered by teamId, assigneeId, projectId, labelName",
+    "Listed 0 issue(s)",
+  ]);
+  assertEquals(logs.includes("Listed 1 label(s) for team team-1"), true);
+  assertEquals(logs.includes("Listed 1 team(s)"), true);
+  assertEquals(logs.includes("Listing projects for team team-1"), true);
+  assertEquals(logs.includes("Listed 1 project(s)"), true);
+  assertEquals(
+    logs.includes("Listed 1 workflow state(s) for team team-1"),
+    true,
+  );
+  // No filter value reaches the log, and no message is built by
+  // interpolation (each is a fixed template).
+  assertEquals(
+    logs.some((l) => /Secret label|project-secret|user-1/.test(l)),
+    false,
+  );
+  assertEquals(raw.every((m) => !/team-1|Secret|ENG-/.test(m)), true);
 });

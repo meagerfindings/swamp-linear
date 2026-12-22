@@ -189,8 +189,56 @@ export function checkDefaultTeam(globalArgs: GlobalArgs): CheckResult {
 }
 
 /**
- * Live check: the API key authenticates with Linear. The key is redacted
- * from the error in case Linear echoes it back.
+ * The fields of a `@linear/sdk` LinearError this check reads. The SDK sets
+ * `status` only when Linear answered, and types each GraphQL error from the
+ * `extensions.type` Linear sent.
+ */
+interface LinearErrorLike {
+  status?: number;
+  errors?: Array<{ type?: string }>;
+}
+
+/** Why the live check could not confirm the key. */
+export type AuthFailure =
+  | "rejected"
+  | "forbidden"
+  | "rate-limited"
+  | "server-error"
+  | "no-response"
+  | "unrecognized";
+
+/**
+ * Classify a failed viewer request. Only HTTP 401, or a GraphQL error Linear
+ * itself typed as an authentication error, proves the key was rejected. The
+ * SDK labels every other 4xx an authentication error too, so its own `type`
+ * is not used for that.
+ */
+export function classifyAuthFailure(err: unknown): AuthFailure {
+  const { status, errors } = (err ?? {}) as LinearErrorLike;
+  const graphqlType = errors?.[0]?.type;
+  if (status === 401 || graphqlType === "AuthenticationError") {
+    return "rejected";
+  }
+  if (status === 403 || graphqlType === "Forbidden") return "forbidden";
+  if (status === 429 || graphqlType === "Ratelimited") return "rate-limited";
+  if (status !== undefined && status >= 500) return "server-error";
+  if (status === undefined && !errors?.length) return "no-response";
+  return "unrecognized";
+}
+
+/** Remove the API key, and any Linear token, from text shown to the user. */
+export function redactSecrets(text: string, apiKey: string): string {
+  const withoutKey = apiKey.trim()
+    ? text.split(apiKey).join("[REDACTED]")
+    : text;
+  return withoutKey.replace(/lin_(api|oauth)_[A-Za-z0-9]+/g, "[REDACTED]");
+}
+
+/**
+ * Live check: the API key authenticates with Linear. Only a proven
+ * authentication rejection is reported as a bad key; rate limits, server
+ * errors, and failures to reach Linear say the key was not verified. Secrets
+ * are redacted from every message.
  */
 export async function checkAuthenticated(
   client: LinearClient,
@@ -200,12 +248,26 @@ export async function checkAuthenticated(
     await client.getViewer();
     return { pass: true };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const detail = apiKey ? message.split(apiKey).join("[REDACTED]") : message;
-    return {
-      pass: false,
-      errors: [`Linear did not accept the API key: ${detail}`],
-    };
+    const status = (err as LinearErrorLike | null)?.status;
+    const http = status === undefined ? "no HTTP response" : `HTTP ${status}`;
+    const detail = redactSecrets(
+      err instanceof Error ? err.message : String(err),
+      apiKey,
+    );
+    const reason = {
+      "rejected": `Linear rejected the API key (${http})`,
+      "forbidden":
+        `Linear accepted the request but denied access (${http}); check the key's permissions`,
+      "rate-limited":
+        `Linear rate-limited the check (${http}); the key was not verified, retry later`,
+      "server-error":
+        `Linear returned a server error (${http}); the key was not verified, retry later`,
+      "no-response":
+        "Could not get a response from Linear (network error or timeout); the key was not verified",
+      "unrecognized":
+        `The Linear check failed for an unrecognized reason (${http}); the key was not verified`,
+    }[classifyAuthFailure(err)];
+    return { pass: false, errors: [`${reason}: ${detail}`] };
   }
 }
 
@@ -233,6 +295,9 @@ export async function getViewer(
     name: viewer.name,
     email: viewer.email,
     syncedAt: new Date().toISOString(),
+  });
+  context.logger.info("Resolved authenticated viewer {viewerId}", {
+    viewerId: viewer.id,
   });
   return { dataHandles: [handle] };
 }
@@ -348,7 +413,8 @@ function modelName(context: MethodContext): string {
  */
 function logLines(context: MethodContext, text: string): void {
   for (const line of text.split("\n")) {
-    context.logger.info(line.replace(/\{/g, "{{").replace(/\}/g, "}}"));
+    // A placeholder keeps braces in issue text from being read as template.
+    context.logger.info("{line}", { line });
   }
 }
 
@@ -667,7 +733,12 @@ export async function listIssues(
   if (args.projectId) filter.projectId = args.projectId;
   if (args.labelName) filter.labelName = args.labelName;
 
-  context.logger.info(`Listing issues with filter: ${JSON.stringify(filter)}`);
+  // Name the filters, not their values.
+  context.logger.info("Listing issues filtered by {filters}", {
+    filters: Object.keys(filter).filter((k) =>
+      filter[k as keyof IssueFilter] !== undefined
+    ).join(", ") || "none",
+  });
 
   const result = await client.listIssues(filter);
   const handles: DataHandle[] = [];
@@ -678,6 +749,7 @@ export async function listIssues(
     );
   }
 
+  context.logger.info("Listed {count} issue(s)", { count: handles.length });
   return { dataHandles: handles };
 }
 
@@ -745,7 +817,7 @@ export async function listLabels(
     throw new Error("No teamId specified and no defaultTeamId configured");
   }
 
-  context.logger.info(`Listing labels for team ${teamId}`);
+  context.logger.info("Listing labels for team {teamId}", { teamId });
   const labels = await client.listLabels(teamId);
   const handles: DataHandle[] = [];
 
@@ -760,6 +832,10 @@ export async function listLabels(
     );
   }
 
+  context.logger.info("Listed {count} label(s) for team {teamId}", {
+    count: handles.length,
+    teamId,
+  });
   return { dataHandles: handles };
 }
 
@@ -951,6 +1027,7 @@ export async function listTeams(
     );
   }
 
+  context.logger.info("Listed {count} team(s)", { count: handles.length });
   return { dataHandles: handles };
 }
 
@@ -961,9 +1038,9 @@ export async function listProjects(
   args: { teamId?: string; filter?: string },
 ): Promise<MethodResult> {
   const teamId = args.teamId || context.globalArgs.defaultTeamId;
-  context.logger.info(
-    teamId ? `Listing projects for team ${teamId}` : "Listing all projects",
-  );
+  context.logger.info("Listing projects for team {teamId}", {
+    teamId: teamId ?? "all teams",
+  });
 
   const projects = await client.listProjects(teamId);
   const handles: DataHandle[] = [];
@@ -980,6 +1057,7 @@ export async function listProjects(
     );
   }
 
+  context.logger.info("Listed {count} project(s)", { count: handles.length });
   return { dataHandles: handles };
 }
 
@@ -989,14 +1067,18 @@ export async function getDocument(
   context: MethodContext,
   args: { idOrUrl: string },
 ): Promise<MethodResult> {
-  context.logger.info(`Fetching Linear document ${args.idOrUrl}`);
+  context.logger.info("Fetching Linear document {idOrUrl}", {
+    idOrUrl: args.idOrUrl,
+  });
   const document = await client.getDocument(args.idOrUrl);
   const handle = await context.writeResource(
     "document",
     `document-${document.slugId}`,
     documentResourceData(document),
   );
-  context.logger.info(`Fetched Linear document ${document.slugId}`);
+  context.logger.info("Fetched Linear document {slugId}", {
+    slugId: document.slugId,
+  });
   return { dataHandles: [handle] };
 }
 
@@ -1012,7 +1094,9 @@ export async function listProjectResources(
   context: MethodContext,
   args: { projectId: string },
 ): Promise<MethodResult> {
-  context.logger.info(`Listing Resources for Linear project ${args.projectId}`);
+  context.logger.info("Listing Resources for Linear project {projectId}", {
+    projectId: args.projectId,
+  });
   const resources = await client.listProjectResources(args.projectId);
   const syncedAt = new Date().toISOString();
   const handles: DataHandle[] = [
@@ -1055,9 +1139,12 @@ export async function listProjectResources(
   }
 
   context.logger.info(
-    `Fetched ${resources.documents.length} document(s) and ` +
-      `${resources.externalLinks.length} external link(s) for Linear project ` +
-      `${resources.project.id}`,
+    "Fetched {documents} document(s) and {links} external link(s) for Linear project {projectId}",
+    {
+      documents: resources.documents.length,
+      links: resources.externalLinks.length,
+      projectId: resources.project.id,
+    },
   );
   return { dataHandles: handles };
 }
@@ -1073,7 +1160,9 @@ export async function listStates(
     throw new Error("No teamId specified and no defaultTeamId configured");
   }
 
-  context.logger.info(`Listing workflow states for team ${teamId}`);
+  context.logger.info("Listing workflow states for team {teamId}", {
+    teamId,
+  });
   const states = await client.listStates(teamId);
   const handles: DataHandle[] = [];
 
@@ -1089,6 +1178,10 @@ export async function listStates(
     );
   }
 
+  context.logger.info("Listed {count} workflow state(s) for team {teamId}", {
+    count: handles.length,
+    teamId,
+  });
   return { dataHandles: handles };
 }
 
@@ -1104,7 +1197,9 @@ export async function listComments(
   context: MethodContext,
   args: { identifier: string },
 ): Promise<MethodResult> {
-  context.logger.info(`Listing comments for issue ${args.identifier}`);
+  context.logger.info("Listing comments for issue {identifier}", {
+    identifier: args.identifier,
+  });
 
   const issue = await client.getIssue(args.identifier);
   const comments = await client.listComments(issue.id);
@@ -1114,6 +1209,10 @@ export async function listComments(
     `thread-${issue.identifier}`,
     commentThreadResourceData(issue.id, issue.identifier, comments),
   );
+  context.logger.info("Listed {count} comment(s) on issue {identifier}", {
+    count: comments.length,
+    identifier: issue.identifier,
+  });
   return { dataHandles: [handle] };
 }
 

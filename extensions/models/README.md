@@ -301,16 +301,22 @@ safe.
 | `linear-default-team`  | `policy` | `createMyIssue`, `addLabels`       | `defaultTeamId` is set                  |
 | `linear-authenticated` | `live`   | every non-read method              | Linear accepts the key (reads `viewer`) |
 
-The live check redacts the key from its error. Skip it offline with
-`--skip-check-label live`, or run all checks without changing anything with
-`swamp model validate <name>`.
+The live check reports a bad key only when Linear proves it: HTTP 401, or an
+error Linear typed as an authentication error. A 403 says access was denied; a
+rate limit (429), server error (5xx), or failure to reach Linear says the key
+was not verified, so retry later. Anything else is reported as unrecognized.
+Every message has the key, and any `lin_api_`/`lin_oauth_` token, redacted.
+Skip it offline with `--skip-check-label live`, or run all checks without
+changing anything with `swamp model validate <name>`.
 
 ## Logging
 
-Methods that change Linear log an entry and a completion line with swamp's
-structured placeholders. They name issue identifiers, teams, state IDs, comment
-IDs, and changed field names, never issue titles, descriptions, or comment
-bodies.
+Every method logs an entry and a completion line with swamp's structured
+placeholders, never string interpolation. Methods that change Linear name issue
+identifiers, teams, state IDs, comment IDs, and changed field names, never issue
+titles, descriptions, or comment bodies. `listIssues` logs which filters are set,
+not their values. Read summaries such as `getIssue`'s pass each line as a
+placeholder value, so braces in issue text print as written.
 
 ## Resources
 
