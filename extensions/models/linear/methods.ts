@@ -115,6 +115,50 @@ function documentResourceData(
   };
 }
 
+/**
+ * The ID of the team's workflow state named exactly "Backlog" with type
+ * `backlog`. New issues default to it so they never fall into Triage or the
+ * team's default state. Every page of the team's states is read; a failed
+ * page, or anything but exactly one match, fails before any issue is created.
+ */
+async function backlogStateId(
+  client: LinearClient,
+  teamId: string,
+): Promise<string> {
+  const matches = (await client.listStates(teamId)).filter((s) =>
+    s.type === "backlog" && s.name === "Backlog"
+  );
+  if (matches.length !== 1) {
+    throw new Error(
+      `Expected exactly one workflow state named "Backlog" of type backlog ` +
+        `in team ${teamId}, found ${matches.length}; pass stateId explicitly`,
+    );
+  }
+  return matches[0].id;
+}
+
+/**
+ * Resolve the state for one new issue: a given `stateId` as is, otherwise the
+ * team's Backlog. `cache` lets several issues share one lookup per team.
+ */
+async function resolveStateId(
+  client: LinearClient,
+  teamId: string,
+  stateId: string | undefined,
+  cache: Map<string, Promise<string>> = new Map(),
+): Promise<string> {
+  if (stateId !== undefined) {
+    if (!stateId.trim()) {
+      throw new Error(
+        "stateId must not be empty; omit it to use the team's Backlog",
+      );
+    }
+    return stateId;
+  }
+  if (!cache.has(teamId)) cache.set(teamId, backlogStateId(client, teamId));
+  return await cache.get(teamId)!;
+}
+
 /** Resolve the authenticated user's ID, name, and email. */
 export async function getViewer(
   client: LinearClient,
@@ -141,16 +185,18 @@ export async function createMyIssue(
     priority?: number;
     projectId?: string;
     labels?: string;
+    stateId?: string;
   },
 ): Promise<MethodResult> {
   const teamId = context.globalArgs.defaultTeamId;
   if (!teamId) {
     throw new Error("defaultTeamId is required for createMyIssue");
   }
+  const stateId = await resolveStateId(client, teamId, args.stateId);
 
   const viewer = await client.getViewer();
   context.logger.info(
-    `Creating issue "${args.title}" assigned to ${viewer.name}`,
+    `Creating issue in team ${teamId} with state ${stateId}, assigned to ${viewer.name}`,
   );
 
   const projectId = args.projectId || context.globalArgs.defaultProjectId ||
@@ -182,6 +228,7 @@ export async function createMyIssue(
     teamId,
     projectId,
     priority: args.priority,
+    stateId,
     assigneeId: viewer.id,
     labelIds,
   });
@@ -648,10 +695,11 @@ export async function createIssue(
   if (!teamId) {
     throw new Error("No teamId specified and no defaultTeamId configured");
   }
+  const stateId = await resolveStateId(client, teamId, args.stateId);
 
   const parentNote = args.parentId ? ` under parent ${args.parentId}` : "";
   context.logger.info(
-    `Creating issue "${args.title}" in team ${teamId}${parentNote}`,
+    `Creating issue in team ${teamId} with state ${stateId}${parentNote}`,
   );
 
   const issue = await client.createIssue({
@@ -660,7 +708,7 @@ export async function createIssue(
     teamId,
     projectId: args.projectId,
     priority: args.priority,
-    stateId: args.stateId,
+    stateId,
     assigneeId: args.assigneeId,
     parentId: args.parentId,
     estimate: args.estimate,
@@ -716,12 +764,37 @@ export async function createEpic(
     throw new Error("No teamId specified and no defaultTeamId configured");
   }
 
+  // Resolve every issue's state before creating any, one lookup per team, so a
+  // bad team or state leaves nothing half-created.
+  const cache = new Map<string, Promise<string>>();
+  const parentStateId = await resolveStateId(
+    client,
+    teamId,
+    args.parent.stateId,
+    cache,
+  );
+  const childStateIds: string[] = [];
+  for (const child of args.children) {
+    childStateIds.push(
+      await resolveStateId(
+        client,
+        child.teamId || teamId,
+        child.stateId,
+        cache,
+      ),
+    );
+  }
+
   context.logger.info(
-    `Creating epic "${args.parent.title}" in team ${teamId} with ` +
+    `Creating epic in team ${teamId} with state ${parentStateId} and ` +
       `${args.children.length} child issue(s)`,
   );
 
-  const parent = await client.createIssue({ ...args.parent, teamId });
+  const parent = await client.createIssue({
+    ...args.parent,
+    teamId,
+    stateId: parentStateId,
+  });
   const handles: DataHandle[] = [
     await context.writeResource("issue", parent.id, issueResourceData(parent)),
   ];
@@ -732,6 +805,7 @@ export async function createEpic(
       const created = await client.createIssue({
         ...child,
         teamId: child.teamId || teamId,
+        stateId: childStateIds[i],
         parentId: parent.id,
       });
       handles.push(
@@ -745,7 +819,7 @@ export async function createEpic(
       const message = err instanceof Error ? err.message : String(err);
       throw new Error(
         `Epic parent ${parent.identifier} created; child ${i + 1}/` +
-          `${args.children.length} ("${child.title}") failed: ${message}. ` +
+          `${args.children.length} failed: ${message}. ` +
           `${i} child issue(s) were created before the failure.`,
       );
     }

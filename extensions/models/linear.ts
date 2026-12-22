@@ -62,7 +62,9 @@ const epicIssueFields: z.ZodObject<{
     .max(4)
     .optional()
     .describe("Priority: 0=none, 1=urgent, 2=high, 3=medium, 4=low"),
-  stateId: z.string().optional().describe("Workflow state ID"),
+  stateId: z.string().optional().describe(
+    "Workflow state ID; omit for the team's state named Backlog (type backlog). An empty value is refused.",
+  ),
   assigneeId: z.string().optional().describe("Assignee user ID"),
   estimate: z
     .number()
@@ -286,7 +288,7 @@ function getClient(
  */
 export const model = {
   type: "@mgreten/linear",
-  version: "2026.12.10.1",
+  version: "2026.12.22.1",
   globalArguments: GlobalArgsSchema,
   // Additive releases leave globalArguments unchanged, so existing instances
   // migrate with their configuration untouched.
@@ -318,6 +320,12 @@ export const model = {
     {
       toVersion: "2026.12.10.1",
       description: "Add deletion of your own comments; config unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => ({ ...old }),
+    },
+    {
+      toVersion: "2026.12.22.1",
+      description:
+        "createIssue, createMyIssue, and createEpic default to the team's Backlog state; createMyIssue accepts stateId; listStates reads every page; config unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => ({ ...old }),
     },
   ],
@@ -430,6 +438,12 @@ export const model = {
           .string()
           .optional()
           .describe("Comma-separated label names to attach"),
+        stateId: z
+          .string()
+          .optional()
+          .describe(
+            "Workflow state ID; omit for the team's state named Backlog (type backlog). An empty value is refused.",
+          ),
       }),
       execute: (args: unknown, context: unknown): Promise<MethodResult> =>
         createMyIssue(
@@ -441,6 +455,7 @@ export const model = {
             priority?: number;
             projectId?: string;
             labels?: string;
+            stateId?: string;
           },
         ),
     },
@@ -635,7 +650,12 @@ export const model = {
           .max(4)
           .optional()
           .describe("Priority: 0=none, 1=urgent, 2=high, 3=medium, 4=low"),
-        stateId: z.string().optional().describe("Workflow state ID"),
+        stateId: z
+          .string()
+          .optional()
+          .describe(
+            "Workflow state ID; omit for the team's state named Backlog (type backlog). An empty value is refused.",
+          ),
         assigneeId: z.string().optional().describe("Assignee user ID"),
         parentId: z
           .string()
@@ -668,7 +688,8 @@ export const model = {
       description:
         "Create an epic: a parent issue plus N child sub-issues linked to " +
         "it. Children are created after the parent and inherit its teamId " +
-        "unless they set their own.",
+        "unless they set their own. Every issue without a stateId goes to " +
+        "its team's Backlog, resolved before anything is created.",
       arguments: z.object({
         parent: epicIssueFields.describe("The parent (epic) issue"),
         children: z

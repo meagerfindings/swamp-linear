@@ -1,9 +1,9 @@
 manifestVersion: 1
 name: "@mgreten/linear"
-version: "2026.12.10.1"
+version: "2026.12.22.1"
 description: >
   Linear project management integration for swamp — issue CRUD with
-  fail-closed verified deletion,
+  new issues defaulting to the team's Backlog, fail-closed verified deletion,
   sub-issue (parent) and estimate support, single-call epic creation
   (parent + child sub-issues), viewer auto-assignment, label management by
   name, comment threads, issue uploads (description, comments, attachments) with

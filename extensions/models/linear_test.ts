@@ -202,6 +202,253 @@ Deno.test("client adapter forwards sub-issue parent and estimate to the SDK", as
   assertEquals(result.identifier, "ENG-42");
 });
 
+type FakeState = { id: string; name: string; type: string };
+
+/**
+ * A client whose teams list their workflow states over one or more pages (an
+ * Error entry makes that page's fetch fail). It records each state lookup and
+ * issueCreate, in order, and each issueCreate input.
+ */
+function backlogClient(
+  pagesByTeam: Record<string, Array<FakeState[] | Error>> = {
+    "team-1": [[
+      { id: "t1-triage", name: "Triage", type: "triage" },
+      { id: "t1-icebox", name: "Icebox", type: "backlog" },
+      { id: "t1-todo", name: "Todo", type: "unstarted" },
+      { id: "t1-backlog", name: "Backlog", type: "backlog" },
+    ]],
+    "team-2": [[
+      { id: "t2-triage", name: "Triage", type: "triage" },
+      { id: "t2-backlog", name: "Backlog", type: "backlog" },
+    ]],
+  },
+) {
+  const calls: string[] = [];
+  const created: Array<Record<string, unknown>> = [];
+  const logs: string[] = [];
+  const connection = (
+    pages: Array<FakeState[] | Error>,
+    i: number,
+  ): ReturnType<LinearSDKLike["workflowStates"]> => {
+    const entry = pages[i];
+    if (entry instanceof Error) return Promise.reject(entry);
+    return Promise.resolve({
+      nodes: entry.map((s) => ({ ...s, color: "#000" })),
+      pageInfo: { hasNextPage: i < pages.length - 1, endCursor: `c${i}` },
+      fetchNext: () => connection(pages, i + 1),
+    });
+  };
+  const client = buildLinearClient(sdk({
+    workflowStates: (opts) => {
+      const teamId = (opts as { filter: { team: { id: { eq: string } } } })
+        .filter.team.id.eq;
+      calls.push(`states:${teamId}`);
+      return connection(pagesByTeam[teamId] ?? [[]], 0);
+    },
+    createIssue: (input) => {
+      calls.push("create");
+      created.push(input as unknown as Record<string, unknown>);
+      return Promise.resolve({
+        success: true,
+        issue: Promise.resolve(issueNode()),
+      });
+    },
+  }));
+  const context = {
+    globalArgs: { apiKey: "k", defaultTeamId: "team-1" },
+    logger: { info: (msg: string) => logs.push(msg) },
+    writeResource: (spec: string, instance: string) =>
+      Promise.resolve({ spec, instance, data: {} }),
+  };
+  return { client, context, calls, created, logs };
+}
+
+Deno.test("createIssue and createMyIssue default to the target team's Backlog, not Icebox", async () => {
+  const { createIssue, createMyIssue } = await import("./linear/methods.ts");
+  const t = backlogClient();
+
+  await createIssue(t.client, t.context, { title: "Secret title" });
+  await createIssue(t.client, t.context, { title: "Other", teamId: "team-2" });
+  await createMyIssue(t.client, t.context, { title: "Secret title" });
+
+  assertEquals(t.created.map((c) => [c.teamId, c.stateId]), [
+    ["team-1", "t1-backlog"],
+    ["team-2", "t2-backlog"],
+    ["team-1", "t1-backlog"],
+  ]);
+  // Logs name the resolved state, never the issue title.
+  assertEquals(t.logs.some((l) => l.includes("Secret title")), false);
+  assertEquals(t.logs.filter((l) => l.includes("t1-backlog")).length, 2);
+});
+
+Deno.test("the Backlog lookup reads every page of the team's states", async () => {
+  // Regression: only the first page was read, so a backlog-type Icebox on
+  // page one was used while the real Backlog sat on page two.
+  const { createIssue } = await import("./linear/methods.ts");
+  const t = backlogClient({
+    "team-1": [
+      [
+        { id: "icebox", name: "Icebox", type: "backlog" },
+        { id: "triage", name: "Triage", type: "triage" },
+      ],
+      [{ id: "backlog", name: "Backlog", type: "backlog" }],
+    ],
+  });
+
+  await createIssue(t.client, t.context, { title: "A" });
+
+  assertEquals(t.created.map((c) => c.stateId), ["backlog"]);
+});
+
+Deno.test("a failed state page fails before any issue is created", async () => {
+  const { createIssue, createMyIssue } = await import("./linear/methods.ts");
+  const t = backlogClient({
+    "team-1": [
+      [{ id: "icebox", name: "Icebox", type: "backlog" }],
+      new Error("page two timed out"),
+    ],
+  });
+
+  await assertRejects(
+    () => createIssue(t.client, t.context, { title: "A" }),
+    Error,
+    "page two timed out",
+  );
+  await assertRejects(
+    () => createMyIssue(t.client, t.context, { title: "B" }),
+    Error,
+    "page two timed out",
+  );
+  assertEquals(t.created, []);
+});
+
+Deno.test("a missing or ambiguous Backlog fails before any issue is created", async () => {
+  const { createIssue, createMyIssue } = await import("./linear/methods.ts");
+  const t = backlogClient({
+    // Backlog-type states with other names do not count.
+    "team-1": [[
+      { id: "icebox", name: "Icebox", type: "backlog" },
+      { id: "todo", name: "Todo", type: "backlog" },
+      { id: "lower", name: "backlog", type: "backlog" },
+    ]],
+    // A state named Backlog of another type does not count.
+    "team-2": [[{ id: "b", name: "Backlog", type: "unstarted" }]],
+    "team-3": [
+      [{ id: "b1", name: "Backlog", type: "backlog" }],
+      [{ id: "b2", name: "Backlog", type: "backlog" }],
+    ],
+  });
+
+  for (const teamId of ["team-1", "team-2"]) {
+    await assertRejects(
+      () => createIssue(t.client, t.context, { title: "A", teamId }),
+      Error,
+      "found 0",
+    );
+  }
+  await assertRejects(
+    () => createMyIssue(t.client, t.context, { title: "B" }),
+    Error,
+    "found 0",
+  );
+  await assertRejects(
+    () => createIssue(t.client, t.context, { title: "C", teamId: "team-3" }),
+    Error,
+    "found 2",
+  );
+  assertEquals(t.created, []);
+});
+
+Deno.test("an explicit stateId wins without a lookup; an empty one is refused", async () => {
+  const { createIssue, createMyIssue } = await import("./linear/methods.ts");
+  const t = backlogClient();
+
+  await createIssue(t.client, t.context, { title: "A", stateId: "t1-todo" });
+  await createMyIssue(t.client, t.context, {
+    title: "B",
+    stateId: "t1-triage",
+  });
+  assertEquals(t.created.map((c) => c.stateId), ["t1-todo", "t1-triage"]);
+  assertEquals(t.calls, ["create", "create"]);
+
+  for (const stateId of ["", "  "]) {
+    await assertRejects(
+      () => createIssue(t.client, t.context, { title: "C", stateId }),
+      Error,
+      "stateId must not be empty",
+    );
+    await assertRejects(
+      () => createMyIssue(t.client, t.context, { title: "D", stateId }),
+      Error,
+      "stateId must not be empty",
+    );
+  }
+  assertEquals(t.calls, ["create", "create"]);
+});
+
+Deno.test("createEpic resolves each team's Backlog once, before creating anything", async () => {
+  const { createEpic } = await import("./linear/methods.ts");
+  const t = backlogClient();
+
+  await createEpic(t.client, t.context, {
+    parent: { title: "Epic" },
+    children: [
+      { title: "Inherits team-1" },
+      { title: "Own team", teamId: "team-2" },
+      { title: "Explicit", stateId: "t1-todo" },
+      { title: "Inherits again" },
+      { title: "Team-2 again", teamId: "team-2" },
+    ],
+  });
+
+  assertEquals(t.calls, [
+    "states:team-1",
+    "states:team-2",
+    "create",
+    "create",
+    "create",
+    "create",
+    "create",
+    "create",
+  ]);
+  assertEquals(t.created.map((c) => [c.teamId, c.stateId]), [
+    ["team-1", "t1-backlog"],
+    ["team-1", "t1-backlog"],
+    ["team-2", "t2-backlog"],
+    ["team-1", "t1-todo"],
+    ["team-1", "t1-backlog"],
+    ["team-2", "t2-backlog"],
+  ]);
+});
+
+Deno.test("createEpic creates no parent when a child's team has no Backlog", async () => {
+  const { createEpic } = await import("./linear/methods.ts");
+  const t = backlogClient({
+    "team-1": [[{ id: "t1-backlog", name: "Backlog", type: "backlog" }]],
+    "team-2": [[{ id: "t2-icebox", name: "Icebox", type: "backlog" }]],
+  });
+
+  await assertRejects(
+    () =>
+      createEpic(t.client, t.context, {
+        parent: { title: "Epic" },
+        children: [{ title: "Fine" }, { title: "Bad", teamId: "team-2" }],
+      }),
+    Error,
+    "team-2",
+  );
+  await assertRejects(
+    () =>
+      createEpic(t.client, t.context, {
+        parent: { title: "Epic" },
+        children: [{ title: "Empty override", stateId: "" }],
+      }),
+    Error,
+    "stateId must not be empty",
+  );
+  assertEquals(t.created, []);
+});
+
 Deno.test("createEpic schema accepts a parent and children with estimates", () => {
   const input = {
     parent: { title: "Epic: photo upload", teamId: "team-1", estimate: 8 },
@@ -217,6 +464,13 @@ Deno.test("client creates a parent then links each child via parentId", async ()
   const seen: Array<Record<string, unknown>> = [];
   let counter = 0;
   const client = buildLinearClient(sdk({
+    workflowStates: () =>
+      page([{
+        id: "st-backlog",
+        name: "Backlog",
+        type: "backlog",
+        color: "#000",
+      }]),
     createIssue: (input) => {
       seen.push(input as unknown as Record<string, unknown>);
       counter += 1;
@@ -293,6 +547,13 @@ Deno.test("getIssue and listComments key resources by identifier, not by issue.i
 Deno.test("client reports how many children were created before a failure", async () => {
   let counter = 0;
   const client = buildLinearClient(sdk({
+    workflowStates: () =>
+      page([{
+        id: "st-backlog",
+        name: "Backlog",
+        type: "backlog",
+        color: "#000",
+      }]),
     createIssue: () => {
       counter += 1;
       if (counter === 3) {

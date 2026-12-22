@@ -118,7 +118,9 @@ resource.
 
 Create an issue auto-assigned to the authenticated user, using `defaultTeamId`
 and `defaultProjectId` from global arguments. Accepts optional `priority`,
-`projectId` override, and comma-separated `labels` (resolved by name).
+`projectId` override, comma-separated `labels` (resolved by name), and
+`stateId`. Without `stateId`, the issue goes to the team's Backlog (see
+[Default state: Backlog](#default-state-backlog)).
 
 ### getIssue
 
@@ -189,6 +191,21 @@ Create an issue with full control over all fields: `title`, `description`,
 `teamId`, `projectId`, `priority`, `stateId`, `assigneeId`, `parentId`,
 `estimate`.
 
+#### Default state: Backlog
+
+Without `stateId`, `createIssue`, `createMyIssue`, and `createEpic` put each new
+issue in its team's Backlog instead of Triage or the team's default state. The
+Backlog is the team's one workflow state named exactly `Backlog` with type
+`backlog`; other backlog-type states such as `Icebox` are never used. Every page
+of the team's states is read. The method fails before creating anything when a
+page fails to load or when the team has no such state or more than one. Then
+pass `stateId` explicitly. A sub-team that inherits its parent's workflow
+statuses may not list a Backlog of its own, so it also needs an explicit
+`stateId`.
+
+A non-empty `stateId` is always used as given. An empty or blank `stateId` is
+refused before anything is created; omit it to get the Backlog.
+
 Pass `parentId` (an existing issue ID) to create the new issue as a
 **sub-issue** of that parent. Pass `estimate` to set the story-point estimate on
 the team's configured estimation scale. To create a whole epic in one call,
@@ -199,7 +216,10 @@ prefer `createEpic` below.
 Create an epic in a single call: one parent issue plus N child sub-issues linked
 to it. The parent is created first; each child is then created with its
 `parentId` set to the parent's returned ID, inheriting the parent's `teamId`
-unless it sets its own.
+unless it sets its own. Each issue without a `stateId` goes to its own team's
+Backlog (see [Default state: Backlog](#default-state-backlog)). Every team's
+Backlog is resolved once, before the parent is created, so a team without a
+usable Backlog fails the call with nothing created.
 
 ```yaml
 # method inputs
@@ -245,8 +265,8 @@ section is empty.
 
 ### listStates
 
-List workflow states for a team. Writes each state as a `workflowState`
-resource.
+List workflow states for a team, reading every page. Writes each state as a
+`workflowState` resource.
 
 ### listComments
 

@@ -356,9 +356,9 @@ export interface LinearSDKLike {
     { nodes: Array<{ id: string; name: string; state: string }> }
   >;
   document(id: string): Promise<SDKDocumentNode>;
-  workflowStates(opts?: unknown): Promise<{
-    nodes: Array<{ id: string; name: string; type: string; color: string }>;
-  }>;
+  workflowStates(opts?: unknown): Promise<
+    SDKConnection<{ id: string; name: string; type: string; color: string }>
+  >;
   issueLabels(opts: {
     filter: Record<string, unknown>;
   }): Promise<{
@@ -708,10 +708,13 @@ export function buildLinearClient(sdk: LinearSDKLike): LinearClient {
     },
 
     async listStates(teamId: string): Promise<WorkflowStateData[]> {
-      const conn = await sdk.workflowStates({
-        filter: { team: { id: { eq: teamId } } },
-      });
-      return conn.nodes.map((s) => ({
+      // Every page: a team's states can span more than one.
+      const states = await allConnectionNodes(
+        await sdk.workflowStates({
+          filter: { team: { id: { eq: teamId } } },
+        }),
+      );
+      return states.map((s) => ({
         id: s.id,
         name: s.name,
         type: s.type,
